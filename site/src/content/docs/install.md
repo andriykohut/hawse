@@ -178,8 +178,9 @@ public port below 1024 needs `--user 0`.
 cargo build --release
 ```
 
-The binary is `target/release/hawse`. Cross builds use the `ring` crypto
-provider in place of the default `aws-lc-rs`:
+The binary is `target/release/hawse`. A build can use the `ring` crypto
+provider in place of the default `aws-lc-rs`, without post-quantum key
+exchange:
 
 ```sh
 cargo build --release --no-default-features --features ring

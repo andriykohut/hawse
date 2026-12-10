@@ -33,13 +33,13 @@ jobs:
         include:
           - target: x86_64-unknown-linux-musl
             os: ubuntu-26.04
-            features: --no-default-features --features ring
+            features: ""
           - target: aarch64-unknown-linux-musl
             os: ubuntu-26.04
-            features: --no-default-features --features ring
+            features: ""
           - target: armv7-unknown-linux-musleabihf
             os: ubuntu-26.04
-            features: --no-default-features --features ring
+            features: ""
           - target: aarch64-apple-darwin
             os: macos-latest
             features: ""
