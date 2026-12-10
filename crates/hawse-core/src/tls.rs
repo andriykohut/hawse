@@ -21,6 +21,11 @@ pub fn provider() -> Arc<CryptoProvider> {
     static PROVIDER: OnceLock<Arc<CryptoProvider>> = OnceLock::new();
     Arc::clone(PROVIDER.get_or_init(|| {
         #[cfg(feature = "ring")]
+        #[expect(
+            deprecated,
+            reason = "rustls/rustls#3487 deprecated it as ring has no post-quantum key exchange; \
+                      the Linux release builds still cross-compile with ring"
+        )]
         {
             Arc::new(rustls::crypto::ring::default_provider())
         }
