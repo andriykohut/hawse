@@ -24,7 +24,7 @@ pub fn provider() -> Arc<CryptoProvider> {
         #[expect(
             deprecated,
             reason = "rustls/rustls#3487 deprecated it as ring has no post-quantum key exchange; \
-                      the Linux release builds still cross-compile with ring"
+                      the `ring` feature still builds with it for those who choose it"
         )]
         {
             Arc::new(rustls::crypto::ring::default_provider())
