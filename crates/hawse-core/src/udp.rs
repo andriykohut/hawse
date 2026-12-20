@@ -87,7 +87,7 @@ impl DropCounts {
 /// Never returns; run it as one arm of the `select!` that owns the service's bulk stream.
 pub async fn report_drops(service: &str, drops: &Drops) {
     let mut every = tokio::time::interval(REPORT_EVERY);
-    let mut reported = DropCounts::default();
+    let mut reported = drops.snapshot();
     loop {
         every.tick().await;
         let counts = drops.snapshot();
@@ -259,6 +259,9 @@ mod tests {
         }
         fn kind(&self) -> crate::transport::TransportKind {
             crate::transport::TransportKind::Quic
+        }
+        fn rtt(&self) -> Option<Duration> {
+            None
         }
     }
 

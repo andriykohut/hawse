@@ -123,6 +123,7 @@ pub struct RunningServer {
     pub policy: watch::Sender<Policy>,
     pub events: broadcast::Receiver<server::Event>,
     pub sessions: Sessions,
+    pub metrics: server::Metrics,
     pub cancel: CancellationToken,
     pub task: JoinHandle<()>,
 }
@@ -175,6 +176,7 @@ pub fn start_server(cfg: &ServerConfig, identity: &Identity) -> RunningServer {
     let policy = server.policy();
     let events = server.events();
     let sessions = server.sessions();
+    let metrics = server.metrics();
     let cancel = CancellationToken::new();
     let task = tokio::spawn(server.serve(cancel.clone()));
     RunningServer {
@@ -183,6 +185,7 @@ pub fn start_server(cfg: &ServerConfig, identity: &Identity) -> RunningServer {
         policy,
         events,
         sessions,
+        metrics,
         cancel,
         task,
     }

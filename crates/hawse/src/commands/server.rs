@@ -23,10 +23,20 @@ use crate::terminal::{self, Style};
 
 /// Reads `file` and no other: a reload that looked the config up again could find one that has
 /// since appeared somewhere the lookup tries first, which is not the one being watched.
-fn load(file: &Path, listen: Option<SocketAddr>) -> Result<(ServerConfig, Located), LoadError> {
+fn load(
+    file: &Path,
+    listen: Option<SocketAddr>,
+    metrics: Option<SocketAddr>,
+) -> Result<(ServerConfig, Located), LoadError> {
     let (mut cfg, located) = config_file::load_server(Some(file.to_owned()))?;
     if let Some(listen) = listen {
         cfg.listen = listen;
+    }
+    if let Some(metrics) = metrics {
+        if metrics.port() == 0 {
+            return Err(LoadError::Invalid(ConfigError::MetricsPort));
+        }
+        cfg.metrics.listen = Some(metrics);
     }
     Ok((cfg, located))
 }
@@ -73,6 +83,7 @@ fn raised(limit: Rlimit) -> Option<Rlimit> {
 pub async fn run(
     config: Option<PathBuf>,
     listen: Option<SocketAddr>,
+    metrics: Option<SocketAddr>,
     terminal: Option<Style>,
 ) -> miette::Result<()> {
     // Each visitor and each connection on its way in holds a descriptor, and systemd starts a
@@ -84,7 +95,7 @@ pub async fn run(
     }
     let located = paths::locate(Role::Server, config);
     let reloads = Reloads::new(located.file.clone());
-    let (cfg, _) = load(&located.file, listen)?;
+    let (cfg, _) = load(&located.file, listen, metrics)?;
     let streams = cfg.limits.streams_in_effect();
     if streams < cfg.limits.streams_per_client {
         tracing::warn!(
@@ -105,7 +116,19 @@ pub async fn run(
         .into_diagnostic()
         .wrap_err("cannot start the server")?;
     let addr = server.local_addr();
-    // Before systemd hears the unit is ready, so a status asked once it is finds the socket.
+    // Before systemd hears the unit is ready, so a scrape or status asked once it is finds them.
+    let metrics_server = cfg
+        .metrics
+        .listen
+        .map(|metrics_addr| {
+            let bound = crate::metrics::bind(metrics_addr)
+                .into_diagnostic()
+                .wrap_err_with(|| format!("cannot bind the metrics endpoint on {metrics_addr}"))?;
+            let bound_addr = bound.local_addr().unwrap_or(metrics_addr);
+            tracing::info!(addr = %bound_addr, "serving prometheus metrics");
+            Ok::<_, miette::Report>(tokio::spawn(bound.serve(server.metrics())))
+        })
+        .transpose()?;
     let answering = socket::bind(Role::Server).map(|bound| {
         let (keeper, kept) = watch::channel(Keeper::default());
         tokio::spawn(status::server::keep(server.events(), keeper));
@@ -153,10 +176,13 @@ pub async fn run(
     let policy = server.policy();
     tokio::select! {
         () = server.serve(cancel) => {}
-        () = reload(reloads, listen, &cfg, &located, &policy, terminal) => {}
+        () = reload(reloads, listen, metrics, &cfg, &located, &policy, terminal) => {}
     }
     // The status task's hold on the live sessions keeps the server's events open, and the
     // printer ends when they close.
+    if let Some(metrics_server) = metrics_server {
+        metrics_server.abort();
+    }
     if let Some(answering) = answering {
         answering.abort();
     }
@@ -186,6 +212,7 @@ fn reloaded(started: &ServerConfig, new: &ServerConfig) -> Result<Policy, Config
 async fn reload(
     mut reloads: Reloads,
     listen: Option<SocketAddr>,
+    metrics: Option<SocketAddr>,
     started: &ServerConfig,
     located: &Located,
     policy: &watch::Sender<Policy>,
@@ -193,7 +220,7 @@ async fn reload(
 ) {
     loop {
         reloads.next().await;
-        let cfg = match load(&located.file, listen) {
+        let cfg = match load(&located.file, listen, metrics) {
             // A server started from a file does not fall back to the defaults when the file goes:
             // they authorize nobody.
             Ok((_, found)) if located.exists && !found.exists => {
@@ -287,5 +314,17 @@ mod tests {
             None
         };
         assert_eq!(raised(limit(Some(256), None)), Some(limit(to, None)));
+    }
+
+    #[test]
+    fn load_rejects_a_zero_metrics_port_from_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = load(
+            &dir.path().join("missing.toml"),
+            None,
+            Some("127.0.0.1:0".parse().unwrap()),
+        )
+        .unwrap_err();
+        assert_matches!(err, LoadError::Invalid(ConfigError::MetricsPort));
     }
 }

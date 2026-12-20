@@ -221,3 +221,26 @@ overflow it and the kernel drops what does not fit.
 install server` say when the limit would cap it, and `hawse status` when it
 did. The server sizes the buffer as it starts, so a raised limit takes a
 restart.
+
+To expose Prometheus metrics from the server, give `[metrics]` a listen
+address:
+
+```toml
+[metrics]
+listen = "127.0.0.1:9433"
+```
+
+The endpoint is off by default. When set, the server serves Prometheus text
+exposition (`0.0.4`) on `GET /metrics` (and `HEAD /metrics`) and refuses to
+start if the address cannot be bound. There is no authentication or TLS on this
+listener: bind it to loopback or a private interface such as WireGuard, or
+front it with a reverse proxy. `hawse server --metrics ADDR` overrides
+`metrics.listen` for that run, and changing the address in `server.toml` takes
+a restart.
+
+The endpoint exports server-wide build info, start time, QUIC receive buffer
+size, and authentication failure counts; per-client connectivity, active
+transport and agent info, tunnel round-trip time, session counts, and
+disconnect reasons; and per-service bytes, open and total connections or UDP
+sessions, TCP connection duration histograms, UDP datagrams, drops and
+evictions, and allowlist, stream-limit or backend rejections.

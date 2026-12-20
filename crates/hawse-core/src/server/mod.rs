@@ -1,5 +1,6 @@
 mod limiter;
 mod listener;
+pub mod metrics;
 pub mod policy;
 pub mod ports;
 mod session;
@@ -7,8 +8,9 @@ mod udp;
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use hawse_proto::key::PublicKey;
 use hawse_proto::port::Port;
@@ -22,9 +24,10 @@ use crate::config::ServerConfig;
 use crate::error::chain;
 use crate::identity::{Identity, IdentityError};
 use crate::transport::quic::{self, QuicError, QuicTransport, Tuning};
-use crate::transport::{CloseReason, TransportKind, tcp};
+use crate::transport::{CloseReason, Transport, TransportKind, tcp};
 use crate::{net, tls};
 use limiter::Limiter;
+use metrics::{AuthFailure, LiveInfo, ServerMetrics};
 use policy::Policy;
 use ports::PortAllocator;
 
@@ -113,6 +116,8 @@ pub struct Shared {
     /// Nothing waits on a receiver: one that falls behind misses events, and none at all is the
     /// usual case.
     pub(crate) events: broadcast::Sender<Event>,
+    /// Server-side Prometheus metrics store.
+    pub(crate) metrics: Arc<ServerMetrics>,
 }
 
 impl Shared {
@@ -180,6 +185,7 @@ impl Shared {
             sessions: Mutex::new(HashMap::new()),
             limiter: Mutex::new(Limiter::new(0)),
             events: broadcast::Sender::new(EVENTS),
+            metrics: Arc::new(ServerMetrics::new(0, None)),
         }
     }
 }
@@ -190,6 +196,10 @@ pub struct Live {
     pub cancel: CancellationToken,
     pub done: CancellationToken,
     pub remote: SocketAddr,
+    pub transport: TransportKind,
+    pub agent: String,
+    pub quic_transport: Arc<dyn Transport>,
+    pub ping_rtt_nanos: AtomicU64,
 }
 
 /// A read-only view of a server's live sessions, taken with [`Server::sessions`] before
@@ -207,6 +217,39 @@ impl Sessions {
             .iter()
             .map(|(key, live)| (*key, live.remote))
             .collect()
+    }
+}
+
+/// A read-only view of a server's Prometheus metrics, taken with [`Server::metrics`] before
+/// `serve` consumes the server.
+#[derive(Clone)]
+pub struct Metrics(Arc<Shared>);
+
+impl Metrics {
+    /// Captures a point-in-time snapshot of live session gauges and monotonic counters.
+    pub fn snapshot(&self) -> metrics::Snapshot {
+        let live: Vec<(PublicKey, LiveInfo)> = self
+            .0
+            .sessions
+            .lock()
+            .expect("sessions lock")
+            .iter()
+            .map(|(key, live)| {
+                let rtt = live.quic_transport.rtt().or_else(|| {
+                    let nanos = live.ping_rtt_nanos.load(Ordering::Relaxed);
+                    (nanos != metrics::NO_RTT).then(|| Duration::from_nanos(nanos))
+                });
+                (
+                    *key,
+                    LiveInfo {
+                        transport: live.transport,
+                        agent: live.agent.clone(),
+                        rtt,
+                    },
+                )
+            })
+            .collect();
+        self.0.metrics.snapshot(&self.0.policy.borrow(), &live)
     }
 }
 
@@ -282,6 +325,10 @@ impl Server {
         let tls = Arc::new(tls::server_config(cert, key, tls::provider())?);
         let mut ports = PortAllocator::new(cfg.dynamic_ports);
         ports.reserve(bound.port());
+        let start_time = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
         let shared = Arc::new(Shared {
             policy: watch::Sender::new(Policy::from_config(cfg)),
             ports: Mutex::new(ports),
@@ -295,6 +342,7 @@ impl Server {
             sessions: Mutex::new(HashMap::new()),
             limiter: Mutex::new(Limiter::new(cfg.limits.auth_failures_per_minute)),
             events: broadcast::Sender::new(EVENTS),
+            metrics: Arc::new(ServerMetrics::new(start_time, receive_buffer)),
         });
         Ok(Self {
             endpoint,
@@ -337,6 +385,11 @@ impl Server {
     /// Which clients hold a session now; it stays valid after `serve` takes the server.
     pub fn sessions(&self) -> Sessions {
         Sessions(Arc::clone(&self.shared))
+    }
+
+    /// Server metrics handle; stays valid after `serve` takes the server.
+    pub fn metrics(&self) -> Metrics {
+        Metrics(Arc::clone(&self.shared))
     }
 
     /// Runs until `cancel` fires or the QUIC endpoint stops accepting. Cancelling reaches every
@@ -396,6 +449,7 @@ impl Server {
                     // Dropped here, with its permit and before TLS: a limited address costs one
                     // accept.
                     let Some(unproven) = self.shared.admit(remote.ip(), permit) else {
+                        self.shared.metrics.auth_failed(AuthFailure::RateLimited);
                         continue;
                     };
                     let shared = Arc::clone(&self.shared);
@@ -412,6 +466,7 @@ impl Server {
                             Err(err) => {
                                 // The TCP handshake has already proved this address.
                                 shared.auth_failed(remote.ip());
+                                shared.metrics.auth_failed(AuthFailure::HandshakeFailed);
                                 tracing::debug!(err = %chain(&err), "tcp handshake failed");
                             }
                         }
@@ -443,6 +498,7 @@ impl Server {
     ) {
         let remote = incoming.remote_address();
         if !self.shared.permits(remote.ip()) {
+            self.shared.metrics.auth_failed(AuthFailure::RateLimited);
             incoming.refuse();
             return;
         }
@@ -474,6 +530,7 @@ impl Server {
                     if validated {
                         shared.auth_failed(remote.ip());
                     }
+                    shared.metrics.auth_failed(AuthFailure::HandshakeFailed);
                     tracing::debug!(err = %chain(&err), "handshake failed");
                 }
             }

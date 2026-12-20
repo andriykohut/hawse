@@ -230,6 +230,10 @@ impl Transport for TcpTransport {
     fn kind(&self) -> TransportKind {
         TransportKind::Tcp
     }
+
+    fn rtt(&self) -> Option<Duration> {
+        None
+    }
 }
 
 fn halves(stream: yamux::Stream) -> (SendHalf, RecvHalf) {

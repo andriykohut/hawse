@@ -7,6 +7,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use bytes::Bytes;
 use futures_util::future::BoxFuture;
@@ -66,7 +67,7 @@ impl CloseReason {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum TransportKind {
     Quic,
     Tcp,
@@ -245,6 +246,8 @@ pub trait Transport: Send + Sync + 'static {
     fn remote_address(&self) -> SocketAddr;
     fn peer_key(&self) -> Option<PublicKey>;
     fn kind(&self) -> TransportKind;
+    /// Smoothed transport round-trip time when the transport tracks one (QUIC); `None` on TCP.
+    fn rtt(&self) -> Option<Duration>;
 }
 
 #[cfg(test)]

@@ -15,6 +15,7 @@ use tokio_util::sync::CancellationToken;
 
 use self::table::SessionTable;
 use super::Shared;
+use super::metrics::{BoundGuard, RejectReason, ServiceMetrics};
 use crate::allow::AllowList;
 use crate::error::chain;
 use crate::frame::{read_body, write_frame};
@@ -34,9 +35,22 @@ pub struct UdpService {
     allow: AllowList,
     /// The client writes a PROXY header for this service, so each packet carries the visitor.
     proxy_protocol: bool,
+    metrics: Arc<ServiceMetrics>,
+    _bound: BoundGuard,
     // After `socket`: fields drop in declaration order, and a port released while its socket is
     // still open could be claimed by the next bind and refused by the kernel.
     _claim: PortClaim,
+}
+
+impl Drop for UdpService {
+    fn drop(&mut self) {
+        if let Ok(table) = self.table.lock() {
+            let open = table.len();
+            if open > 0 {
+                self.metrics.remove_udp_sessions(open);
+            }
+        }
+    }
 }
 
 struct PortClaim {
@@ -56,6 +70,10 @@ impl Drop for PortClaim {
 
 impl UdpService {
     /// Takes over `port`'s claim on the allocator and releases it once the socket is closed.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "each argument is one distinct part of the bound UDP service"
+    )]
     pub fn new(
         id: u16,
         name: String,
@@ -64,15 +82,19 @@ impl UdpService {
         shared: Arc<Shared>,
         allow: AllowList,
         proxy_protocol: bool,
+        metrics: Arc<ServiceMetrics>,
+        bound: BoundGuard,
     ) -> Self {
         Self {
             id,
             name,
             socket,
             table: Mutex::new(SessionTable::new(shared.udp_sessions, IDLE)),
-            drops: Arc::default(),
+            drops: metrics.udp_drops(),
             allow,
             proxy_protocol,
+            metrics,
+            _bound: bound,
             _claim: PortClaim { port, shared },
         }
     }
@@ -83,6 +105,7 @@ impl UdpService {
         let admitted = self.allow.permits(visitor.ip());
         if !admitted {
             self.drops.not_allowed();
+            self.metrics.rejected(RejectReason::Allowlist);
         }
         admitted
     }
@@ -106,9 +129,12 @@ impl UdpService {
             self.drops.unknown();
             return;
         };
-        if let Err(err) = self.socket.send_to(payload, visitor).await {
-            tracing::debug!(service = self.name, %visitor, err = %chain(&err), "send failed");
-            self.drops.socket();
+        match self.socket.send_to(payload, visitor).await {
+            Ok(_) => self.metrics.datagram_out(payload.len()),
+            Err(err) => {
+                tracing::debug!(service = self.name, %visitor, err = %chain(&err), "send failed");
+                self.drops.socket();
+            }
         }
     }
 }
@@ -140,7 +166,10 @@ async fn inbound(service: &UdpService, sender: &Sender, cancel: &CancellationTok
         tokio::select! {
             () = cancel.cancelled() => break,
             _ = sweep.tick() => {
-                service.table.lock().expect("session table lock").sweep(Instant::now());
+                let removed = service.table.lock().expect("session table lock").sweep(Instant::now());
+                if removed > 0 {
+                    service.metrics.remove_udp_sessions(removed);
+                }
             }
             received = service.socket.recv_from(&mut buf) => {
                 let (len, visitor) = match received {
@@ -162,8 +191,10 @@ async fn inbound(service: &UdpService, sender: &Sender, cancel: &CancellationTok
                     service.drops.at_cap();
                 }
                 if seen.fresh {
+                    service.metrics.add_udp_session(seen.evicted);
                     tracing::debug!(service = service.name, %visitor, session = seen.session, "udp session opened");
                 }
+                service.metrics.datagram_in(len);
                 let header = DatagramHeader { service_id: service.id, session: seen.session };
                 if service.proxy_protocol {
                     sender.send_from(header, visitor, &buf[..len]);
@@ -279,6 +310,9 @@ mod tests {
         let socket = net::bind_udp("127.0.0.1".parse().unwrap(), 0).unwrap();
         let number = socket.local_addr().unwrap().port();
         let allow = AllowList::effective(&["192.0.2.0/24".parse().unwrap()], &[]).unwrap();
+        let shared = Arc::new(Shared::for_tests());
+        let metrics = shared.metrics.service("test", "dns", Kind::Udp);
+        let bound = metrics.bind();
         let service = UdpService::new(
             1,
             "dns".into(),
@@ -287,9 +321,11 @@ mod tests {
                 number,
                 kind: Kind::Udp,
             },
-            Arc::new(Shared::for_tests()),
+            shared,
             allow,
             false,
+            metrics,
+            bound,
         );
         assert!(!service.admits("127.0.0.1:5000".parse().unwrap()));
         assert!(service.admits("[::ffff:192.0.2.9]:5000".parse().unwrap()));
