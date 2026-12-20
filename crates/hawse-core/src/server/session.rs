@@ -59,37 +59,11 @@ pub async fn run(
     // TLS has proved the key by here, so a known one whose link drops before its Hello is a client
     // on a bad network rather than a stranger, and counting it could lock the client out.
     let stranger = shared.policy.borrow().lookup(&key).is_none();
-    // Nothing here is authorized yet, so a peer that never speaks must not hold a task open or stall shutdown.
-    let greeting = async {
-        let (control_send, control_recv) = transport.accept_bi().await?;
-        let mut control = Control::new(control_send, control_recv);
-        let hello = control.next::<ClientMessage>().await;
-        Ok::<_, TransportError>((control, hello))
-    };
-    let greeted = tokio::select! {
-        () = cancel.cancelled() => {
-            transport.close(CloseReason::Shutdown);
-            return;
-        }
-        greeted = tokio::time::timeout(HELLO_DEADLINE, greeting) => greeted,
-    };
-    let Ok(Ok((mut control, hello))) = greeted else {
-        if stranger {
-            shared.auth_failed(remote.ip());
-        }
-        shared.metrics.auth_failed(AuthFailure::BadHello);
-        transport.close(CloseReason::NoHello);
+    let Some((mut control, agent)) =
+        greet(transport.as_ref(), remote, &shared, stranger, &cancel).await
+    else {
         return;
     };
-    let Some(ClientMessage::Hello { agent, .. }) = hello else {
-        if stranger {
-            shared.auth_failed(remote.ip());
-        }
-        shared.metrics.auth_failed(AuthFailure::BadHello);
-        transport.close(CloseReason::BadHello);
-        return;
-    };
-    let agent = msg::printable(&agent);
 
     // Subscribed before the grant is looked up, so the session hears of every reload after it.
     let mut policy = shared.policy.subscribe();
@@ -197,6 +171,46 @@ fn answered_pong(nonce: u64, pinged: &mut Option<(u64, Instant)>) -> Option<Dura
         }
         _ => None,
     }
+}
+
+async fn greet(
+    transport: &dyn Transport,
+    remote: SocketAddr,
+    shared: &Shared,
+    stranger: bool,
+    cancel: &CancellationToken,
+) -> Option<(Control, String)> {
+    // Nothing here is authorized yet, so a peer that never speaks must not hold a task open or stall shutdown.
+    let greeting = async {
+        let (control_send, control_recv) = transport.accept_bi().await?;
+        let mut control = Control::new(control_send, control_recv);
+        let hello = control.next::<ClientMessage>().await;
+        Ok::<_, TransportError>((control, hello))
+    };
+    let greeted = tokio::select! {
+        () = cancel.cancelled() => {
+            transport.close(CloseReason::Shutdown);
+            return None;
+        }
+        greeted = tokio::time::timeout(HELLO_DEADLINE, greeting) => greeted,
+    };
+    let Ok(Ok((control, hello))) = greeted else {
+        if stranger {
+            shared.auth_failed(remote.ip());
+        }
+        shared.metrics.auth_failed(AuthFailure::BadHello);
+        transport.close(CloseReason::NoHello);
+        return None;
+    };
+    let Some(ClientMessage::Hello { agent, .. }) = hello else {
+        if stranger {
+            shared.auth_failed(remote.ip());
+        }
+        shared.metrics.auth_failed(AuthFailure::BadHello);
+        transport.close(CloseReason::BadHello);
+        return None;
+    };
+    Some((control, msg::printable(&agent)))
 }
 
 /// A session's hold on its key. Dropping it signals that the session is done with its ports, then
@@ -388,29 +402,9 @@ impl Session {
                         }
                     };
                     last_heard = Instant::now();
-                    match msg {
-                        ClientMessage::Bind { service, kind, port, allow, proxy_protocol } => {
-                            Some(self.bind(&service, kind, port, &allow, proxy_protocol))
-                        }
-                        ClientMessage::Unbind { service } => {
-                            // A client that changes a service asks for the same port in its next
-                            // message, and a service told to stop has not yet given it back.
-                            if let Some(port) = self.unbind(&service) {
-                                self.freed(port).await;
-                            }
-                            None
-                        }
-                        ClientMessage::Ping { nonce } => Some(ServerMessage::Pong { nonce }),
-                        ClientMessage::Pong { nonce } => {
-                            if let Some(rtt) = answered_pong(nonce, &mut pinged) {
-                                let nanos = u64::try_from(rtt.as_nanos())
-                                    .unwrap_or(NO_RTT - 1)
-                                    .min(NO_RTT - 1);
-                                self.claim.live.ping_rtt_nanos.store(nanos, Ordering::Relaxed);
-                            }
-                            None
-                        }
-                        ClientMessage::Hello { .. } => break CloseReason::DuplicateHello,
+                    match self.handle_message(msg, &mut pinged).await {
+                        Ok(reply) => reply,
+                        Err(reason) => break reason,
                     }
                 }
             };
@@ -471,6 +465,125 @@ impl Session {
         self.transport.close(reason);
     }
 
+    async fn handle_message(
+        &mut self,
+        msg: ClientMessage,
+        pinged: &mut Option<(u64, Instant)>,
+    ) -> Result<Option<ServerMessage>, CloseReason> {
+        match msg {
+            ClientMessage::Bind {
+                service,
+                kind,
+                port,
+                allow,
+                proxy_protocol,
+            } => Ok(Some(self.bind(
+                &service,
+                kind,
+                port,
+                &allow,
+                proxy_protocol,
+            ))),
+            ClientMessage::Unbind { service } => {
+                // A client that changes a service asks for the same port in its next
+                // message, and a service told to stop has not yet given it back.
+                if let Some(port) = self.unbind(&service) {
+                    self.freed(port).await;
+                }
+                Ok(None)
+            }
+            ClientMessage::Ping { nonce } => Ok(Some(ServerMessage::Pong { nonce })),
+            ClientMessage::Pong { nonce } => {
+                self.record_pong(nonce, pinged);
+                Ok(None)
+            }
+            ClientMessage::Hello { .. } => Err(CloseReason::DuplicateHello),
+        }
+    }
+
+    fn record_pong(&self, nonce: u64, pinged: &mut Option<(u64, Instant)>) {
+        if let Some(rtt) = answered_pong(nonce, pinged) {
+            let nanos = u64::try_from(rtt.as_nanos())
+                .unwrap_or(NO_RTT - 1)
+                .min(NO_RTT - 1);
+            self.claim
+                .live
+                .ping_rtt_nanos
+                .store(nanos, Ordering::Relaxed);
+        }
+    }
+
+    fn spawn_tcp(
+        &self,
+        id: u16,
+        service: &str,
+        port: Option<u16>,
+        allow: AllowList,
+        cancel: CancellationToken,
+    ) -> Result<Port, BindFailure> {
+        let (port, listener) = self.open(service, Kind::Tcp, port, net::bind_tcp)?;
+        let metrics = self
+            .shared
+            .metrics
+            .service(&self.grant.name, service, Kind::Tcp);
+        let bound = metrics.bind();
+        self.tasks.spawn(listener::serve(
+            Arc::clone(&self.transport),
+            listener,
+            listener::Public {
+                service_id: id,
+                port,
+                allow,
+                metrics,
+                bound,
+            },
+            Arc::clone(&self.shared),
+            Arc::clone(&self.streams),
+            cancel,
+            self.tasks.clone(),
+        ));
+        Ok(port)
+    }
+
+    fn spawn_udp(
+        &self,
+        id: u16,
+        service: &str,
+        port: Option<u16>,
+        allow: AllowList,
+        proxy_protocol: bool,
+        cancel: CancellationToken,
+    ) -> Result<Port, BindFailure> {
+        let (port, socket) = self.open(service, Kind::Udp, port, net::bind_udp)?;
+        let metrics = self
+            .shared
+            .metrics
+            .service(&self.grant.name, service, Kind::Udp);
+        let bound_guard = metrics.bind();
+        let bound = Arc::new(UdpService::new(
+            id,
+            service.to_owned(),
+            socket,
+            port,
+            Arc::clone(&self.shared),
+            allow,
+            proxy_protocol,
+            metrics,
+            bound_guard,
+        ));
+        self.udp
+            .write()
+            .expect("udp services lock")
+            .insert(id, Arc::clone(&bound));
+        self.tasks.spawn(udp::serve(
+            bound,
+            Arc::clone(&self.transport),
+            Arc::clone(&self.streams),
+            cancel,
+        ));
+        Ok(port)
+    }
+
     fn bind(
         &mut self,
         service: &str,
@@ -506,61 +619,13 @@ impl Session {
         };
         let cancel = CancellationToken::new();
         let fixed = port.is_some();
-        let port = match kind {
-            Kind::Tcp => {
-                let (port, listener) = match self.open(service, kind, port, net::bind_tcp) {
-                    Ok(opened) => opened,
-                    Err(reason) => return failed(reason),
-                };
-                let metrics = self.shared.metrics.service(&self.grant.name, service, kind);
-                let bound = metrics.bind();
-                self.tasks.spawn(listener::serve(
-                    Arc::clone(&self.transport),
-                    listener,
-                    listener::Public {
-                        service_id: id,
-                        port,
-                        allow,
-                        metrics,
-                        bound,
-                    },
-                    Arc::clone(&self.shared),
-                    Arc::clone(&self.streams),
-                    cancel.clone(),
-                    self.tasks.clone(),
-                ));
-                port
-            }
-            Kind::Udp => {
-                let (port, socket) = match self.open(service, kind, port, net::bind_udp) {
-                    Ok(opened) => opened,
-                    Err(reason) => return failed(reason),
-                };
-                let metrics = self.shared.metrics.service(&self.grant.name, service, kind);
-                let bound_guard = metrics.bind();
-                let bound = Arc::new(UdpService::new(
-                    id,
-                    service.to_owned(),
-                    socket,
-                    port,
-                    Arc::clone(&self.shared),
-                    allow,
-                    proxy_protocol,
-                    metrics,
-                    bound_guard,
-                ));
-                self.udp
-                    .write()
-                    .expect("udp services lock")
-                    .insert(id, Arc::clone(&bound));
-                self.tasks.spawn(udp::serve(
-                    bound,
-                    Arc::clone(&self.transport),
-                    Arc::clone(&self.streams),
-                    cancel.clone(),
-                ));
-                port
-            }
+        let opened = match kind {
+            Kind::Tcp => self.spawn_tcp(id, service, port, allow, cancel.clone()),
+            Kind::Udp => self.spawn_udp(id, service, port, allow, proxy_protocol, cancel.clone()),
+        };
+        let port = match opened {
+            Ok(port) => port,
+            Err(reason) => return failed(reason),
         };
         self.last_id = id;
         self.services.insert(

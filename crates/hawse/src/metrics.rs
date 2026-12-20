@@ -48,10 +48,15 @@ fn write_header(out: &mut String, name: &str, help: &str, kind: &str) {
 /// Renders `snapshot` in Prometheus text exposition format (`0.0.4`).
 pub fn render(snapshot: &Snapshot) -> String {
     let mut out = String::with_capacity(2048);
+    render_server(&mut out, snapshot);
+    render_clients(&mut out, snapshot);
+    render_services(&mut out, &snapshot.services);
+    out
+}
 
-    // Server-wide metrics
+fn render_server(out: &mut String, snapshot: &Snapshot) {
     write_header(
-        &mut out,
+        out,
         "hawse_build_info",
         "Build information about this hawse server.",
         "gauge",
@@ -63,7 +68,7 @@ pub fn render(snapshot: &Snapshot) -> String {
     );
 
     write_header(
-        &mut out,
+        out,
         "hawse_start_time_seconds",
         "Unix timestamp in seconds when the hawse server started.",
         "gauge",
@@ -76,7 +81,7 @@ pub fn render(snapshot: &Snapshot) -> String {
 
     if let Some(bytes) = snapshot.receive_buffer_bytes {
         write_header(
-            &mut out,
+            out,
             "hawse_quic_receive_buffer_bytes",
             "Kernel-reported receive buffer size of the QUIC listening socket in bytes.",
             "gauge",
@@ -86,7 +91,7 @@ pub fn render(snapshot: &Snapshot) -> String {
 
     if !snapshot.auth_failures.is_empty() {
         write_header(
-            &mut out,
+            out,
             "hawse_auth_failures_total",
             "Total failed client handshakes and authentication attempts.",
             "counter",
@@ -99,11 +104,12 @@ pub fn render(snapshot: &Snapshot) -> String {
             );
         }
     }
+}
 
-    // Per-client metrics
+fn render_clients(out: &mut String, snapshot: &Snapshot) {
     if !snapshot.clients.is_empty() {
         write_header(
-            &mut out,
+            out,
             "hawse_client_connected",
             "Whether each configured client currently holds a live session (1 or 0).",
             "gauge",
@@ -125,7 +131,7 @@ pub fn render(snapshot: &Snapshot) -> String {
         .collect();
     if !connected_clients.is_empty() {
         write_header(
-            &mut out,
+            out,
             "hawse_client_info",
             "Metadata about currently connected clients.",
             "gauge",
@@ -149,7 +155,7 @@ pub fn render(snapshot: &Snapshot) -> String {
         .collect();
     if !rtt_clients.is_empty() {
         write_header(
-            &mut out,
+            out,
             "hawse_client_rtt_seconds",
             "Latest measured tunnel round-trip time to each connected client in seconds.",
             "gauge",
@@ -165,7 +171,7 @@ pub fn render(snapshot: &Snapshot) -> String {
 
     if !snapshot.client_sessions.is_empty() {
         write_header(
-            &mut out,
+            out,
             "hawse_client_sessions_total",
             "Total authenticated sessions accepted per client and transport.",
             "counter",
@@ -181,7 +187,7 @@ pub fn render(snapshot: &Snapshot) -> String {
 
     if !snapshot.client_disconnects.is_empty() {
         write_header(
-            &mut out,
+            out,
             "hawse_client_disconnects_total",
             "Total client sessions ended per client and reason.",
             "counter",
@@ -195,218 +201,234 @@ pub fn render(snapshot: &Snapshot) -> String {
             );
         }
     }
+}
 
-    // Per-service metrics
-    if !snapshot.services.is_empty() {
-        write_header(
-            &mut out,
-            "hawse_service_bytes_total",
-            "Total bytes relayed per service and direction (in = visitor to client, out = client to visitor).",
-            "counter",
+fn render_services(out: &mut String, services: &[hawse_core::server::metrics::ServiceSnapshot]) {
+    if services.is_empty() {
+        return;
+    }
+    write_header(
+        out,
+        "hawse_service_bytes_total",
+        "Total bytes relayed per service and direction (in = visitor to client, out = client to visitor).",
+        "counter",
+    );
+    for s in services {
+        let client = escape_label(&s.client);
+        let service = escape_label(&s.service);
+        let proto = protocol_str(s.protocol);
+        let _ = writeln!(
+            out,
+            "hawse_service_bytes_total{{client=\"{client}\",service=\"{service}\",protocol=\"{proto}\",direction=\"in\"}} {}",
+            s.bytes_in
         );
-        for s in &snapshot.services {
-            let client = escape_label(&s.client);
-            let service = escape_label(&s.service);
-            let proto = protocol_str(s.protocol);
-            let _ = writeln!(
-                out,
-                "hawse_service_bytes_total{{client=\"{client}\",service=\"{service}\",protocol=\"{proto}\",direction=\"in\"}} {}",
-                s.bytes_in
-            );
-            let _ = writeln!(
-                out,
-                "hawse_service_bytes_total{{client=\"{client}\",service=\"{service}\",protocol=\"{proto}\",direction=\"out\"}} {}",
-                s.bytes_out
-            );
-        }
-
-        let open_services: Vec<_> = snapshot.services.iter().filter(|s| s.show_open).collect();
-        if !open_services.is_empty() {
-            write_header(
-                &mut out,
-                "hawse_service_connections_open",
-                "Currently open TCP visitor connections or active UDP visitor sessions per service.",
-                "gauge",
-            );
-            for s in open_services {
-                let _ = writeln!(
-                    out,
-                    "hawse_service_connections_open{{client=\"{}\",service=\"{}\",protocol=\"{}\"}} {}",
-                    escape_label(&s.client),
-                    escape_label(&s.service),
-                    protocol_str(s.protocol),
-                    s.connections_open
-                );
-            }
-        }
-
-        write_header(
-            &mut out,
-            "hawse_service_connections_total",
-            "Total TCP visitor connections or UDP visitor sessions opened per service.",
-            "counter",
+        let _ = writeln!(
+            out,
+            "hawse_service_bytes_total{{client=\"{client}\",service=\"{service}\",protocol=\"{proto}\",direction=\"out\"}} {}",
+            s.bytes_out
         );
-        for s in &snapshot.services {
+    }
+
+    let open_services: Vec<_> = services.iter().filter(|s| s.show_open).collect();
+    if !open_services.is_empty() {
+        write_header(
+            out,
+            "hawse_service_connections_open",
+            "Currently open TCP visitor connections or active UDP visitor sessions per service.",
+            "gauge",
+        );
+        for s in open_services {
             let _ = writeln!(
                 out,
-                "hawse_service_connections_total{{client=\"{}\",service=\"{}\",protocol=\"{}\"}} {}",
+                "hawse_service_connections_open{{client=\"{}\",service=\"{}\",protocol=\"{}\"}} {}",
                 escape_label(&s.client),
                 escape_label(&s.service),
                 protocol_str(s.protocol),
-                s.connections_total
+                s.connections_open
             );
-        }
-
-        let timed_services: Vec<_> = snapshot
-            .services
-            .iter()
-            .filter_map(|s| s.duration.as_ref().map(|d| (s, d)))
-            .collect();
-        if !timed_services.is_empty() {
-            write_header(
-                &mut out,
-                "hawse_service_connection_duration_seconds",
-                "Duration of completed TCP visitor connections per service in seconds.",
-                "histogram",
-            );
-            for (s, hist) in timed_services {
-                let client = escape_label(&s.client);
-                let service = escape_label(&s.service);
-                for (le, count) in hist.buckets {
-                    let _ = writeln!(
-                        out,
-                        "hawse_service_connection_duration_seconds_bucket{{client=\"{client}\",service=\"{service}\",le=\"{le}\"}} {count}"
-                    );
-                }
-                let _ = writeln!(
-                    out,
-                    "hawse_service_connection_duration_seconds_bucket{{client=\"{client}\",service=\"{service}\",le=\"+Inf\"}} {}",
-                    hist.count
-                );
-                let _ = writeln!(
-                    out,
-                    "hawse_service_connection_duration_seconds_sum{{client=\"{client}\",service=\"{service}\"}} {}",
-                    hist.sum_seconds
-                );
-                let _ = writeln!(
-                    out,
-                    "hawse_service_connection_duration_seconds_count{{client=\"{client}\",service=\"{service}\"}} {}",
-                    hist.count
-                );
-            }
-        }
-
-        let udp_services: Vec<_> = snapshot
-            .services
-            .iter()
-            .filter(|s| s.protocol == Kind::Udp)
-            .collect();
-        if !udp_services.is_empty() {
-            write_header(
-                &mut out,
-                "hawse_service_datagrams_total",
-                "Total UDP datagrams relayed per service and direction.",
-                "counter",
-            );
-            for s in &udp_services {
-                let client = escape_label(&s.client);
-                let service = escape_label(&s.service);
-                let _ = writeln!(
-                    out,
-                    "hawse_service_datagrams_total{{client=\"{client}\",service=\"{service}\",direction=\"in\"}} {}",
-                    s.datagrams_in
-                );
-                let _ = writeln!(
-                    out,
-                    "hawse_service_datagrams_total{{client=\"{client}\",service=\"{service}\",direction=\"out\"}} {}",
-                    s.datagrams_out
-                );
-            }
-
-            let udp_drops: Vec<_> = udp_services
-                .iter()
-                .flat_map(|s| {
-                    [
-                        ("queue_full", s.udp_drops.queue_full),
-                        ("bulk_full", s.udp_drops.bulk_full),
-                        ("socket", s.udp_drops.socket),
-                        ("unknown", s.udp_drops.unknown),
-                    ]
-                    .into_iter()
-                    .filter(|&(_, n)| n > 0)
-                    .map(move |(reason, n)| (&s.client, &s.service, reason, n))
-                })
-                .collect();
-            if !udp_drops.is_empty() {
-                write_header(
-                    &mut out,
-                    "hawse_service_udp_drops_total",
-                    "Total UDP datagrams dropped on the server per service and reason.",
-                    "counter",
-                );
-                for (client, service, reason, count) in udp_drops {
-                    let _ = writeln!(
-                        out,
-                        "hawse_service_udp_drops_total{{client=\"{}\",service=\"{}\",reason=\"{reason}\"}} {count}",
-                        escape_label(client),
-                        escape_label(service)
-                    );
-                }
-            }
-
-            let udp_evictions: Vec<_> = udp_services
-                .iter()
-                .filter(|s| s.udp_drops.at_cap > 0)
-                .collect();
-            if !udp_evictions.is_empty() {
-                write_header(
-                    &mut out,
-                    "hawse_service_udp_evictions_total",
-                    "Total UDP visitor sessions evicted at limits.udp_sessions_per_service.",
-                    "counter",
-                );
-                for s in udp_evictions {
-                    let _ = writeln!(
-                        out,
-                        "hawse_service_udp_evictions_total{{client=\"{}\",service=\"{}\"}} {}",
-                        escape_label(&s.client),
-                        escape_label(&s.service),
-                        s.udp_drops.at_cap
-                    );
-                }
-            }
-        }
-
-        let rejections: Vec<_> = snapshot
-            .services
-            .iter()
-            .flat_map(|s| {
-                s.rejected
-                    .iter()
-                    .map(move |(&reason, &count)| (s, reason, count))
-            })
-            .collect();
-        if !rejections.is_empty() {
-            write_header(
-                &mut out,
-                "hawse_service_rejected_total",
-                "Total visitors or datagrams rejected per service, protocol, and reason.",
-                "counter",
-            );
-            for (s, reason, count) in rejections {
-                let _ = writeln!(
-                    out,
-                    "hawse_service_rejected_total{{client=\"{}\",service=\"{}\",protocol=\"{}\",reason=\"{}\"}} {count}",
-                    escape_label(&s.client),
-                    escape_label(&s.service),
-                    protocol_str(s.protocol),
-                    escape_label(reason)
-                );
-            }
         }
     }
 
-    out
+    write_header(
+        out,
+        "hawse_service_connections_total",
+        "Total TCP visitor connections or UDP visitor sessions opened per service.",
+        "counter",
+    );
+    for s in services {
+        let _ = writeln!(
+            out,
+            "hawse_service_connections_total{{client=\"{}\",service=\"{}\",protocol=\"{}\"}} {}",
+            escape_label(&s.client),
+            escape_label(&s.service),
+            protocol_str(s.protocol),
+            s.connections_total
+        );
+    }
+
+    render_duration_histograms(out, services);
+    render_udp_services(out, services);
+    render_rejections(out, services);
+}
+
+fn render_duration_histograms(
+    out: &mut String,
+    services: &[hawse_core::server::metrics::ServiceSnapshot],
+) {
+    let timed: Vec<_> = services
+        .iter()
+        .filter_map(|s| s.duration.as_ref().map(|d| (s, d)))
+        .collect();
+    if timed.is_empty() {
+        return;
+    }
+    write_header(
+        out,
+        "hawse_service_connection_duration_seconds",
+        "Duration of completed TCP visitor connections per service in seconds.",
+        "histogram",
+    );
+    for (s, hist) in timed {
+        let client = escape_label(&s.client);
+        let service = escape_label(&s.service);
+        for (le, count) in hist.buckets {
+            let _ = writeln!(
+                out,
+                "hawse_service_connection_duration_seconds_bucket{{client=\"{client}\",service=\"{service}\",le=\"{le}\"}} {count}"
+            );
+        }
+        let _ = writeln!(
+            out,
+            "hawse_service_connection_duration_seconds_bucket{{client=\"{client}\",service=\"{service}\",le=\"+Inf\"}} {}",
+            hist.count
+        );
+        let _ = writeln!(
+            out,
+            "hawse_service_connection_duration_seconds_sum{{client=\"{client}\",service=\"{service}\"}} {}",
+            hist.sum_seconds
+        );
+        let _ = writeln!(
+            out,
+            "hawse_service_connection_duration_seconds_count{{client=\"{client}\",service=\"{service}\"}} {}",
+            hist.count
+        );
+    }
+}
+
+fn render_udp_services(
+    out: &mut String,
+    services: &[hawse_core::server::metrics::ServiceSnapshot],
+) {
+    let udp_services: Vec<_> = services
+        .iter()
+        .filter(|s| s.protocol == Kind::Udp)
+        .collect();
+    if udp_services.is_empty() {
+        return;
+    }
+    write_header(
+        out,
+        "hawse_service_datagrams_total",
+        "Total UDP datagrams relayed per service and direction.",
+        "counter",
+    );
+    for s in &udp_services {
+        let client = escape_label(&s.client);
+        let service = escape_label(&s.service);
+        let _ = writeln!(
+            out,
+            "hawse_service_datagrams_total{{client=\"{client}\",service=\"{service}\",direction=\"in\"}} {}",
+            s.datagrams_in
+        );
+        let _ = writeln!(
+            out,
+            "hawse_service_datagrams_total{{client=\"{client}\",service=\"{service}\",direction=\"out\"}} {}",
+            s.datagrams_out
+        );
+    }
+
+    let udp_drops: Vec<_> = udp_services
+        .iter()
+        .flat_map(|s| {
+            [
+                ("queue_full", s.udp_drops.queue_full),
+                ("bulk_full", s.udp_drops.bulk_full),
+                ("socket", s.udp_drops.socket),
+                ("unknown", s.udp_drops.unknown),
+            ]
+            .into_iter()
+            .filter(|&(_, n)| n > 0)
+            .map(move |(reason, n)| (&s.client, &s.service, reason, n))
+        })
+        .collect();
+    if !udp_drops.is_empty() {
+        write_header(
+            out,
+            "hawse_service_udp_drops_total",
+            "Total UDP datagrams dropped on the server per service and reason.",
+            "counter",
+        );
+        for (client, service, reason, count) in udp_drops {
+            let _ = writeln!(
+                out,
+                "hawse_service_udp_drops_total{{client=\"{}\",service=\"{}\",reason=\"{reason}\"}} {count}",
+                escape_label(client),
+                escape_label(service)
+            );
+        }
+    }
+
+    let udp_evictions: Vec<_> = udp_services
+        .iter()
+        .filter(|s| s.udp_drops.at_cap > 0)
+        .collect();
+    if !udp_evictions.is_empty() {
+        write_header(
+            out,
+            "hawse_service_udp_evictions_total",
+            "Total UDP visitor sessions evicted at limits.udp_sessions_per_service.",
+            "counter",
+        );
+        for s in udp_evictions {
+            let _ = writeln!(
+                out,
+                "hawse_service_udp_evictions_total{{client=\"{}\",service=\"{}\"}} {}",
+                escape_label(&s.client),
+                escape_label(&s.service),
+                s.udp_drops.at_cap
+            );
+        }
+    }
+}
+
+fn render_rejections(out: &mut String, services: &[hawse_core::server::metrics::ServiceSnapshot]) {
+    let rejections: Vec<_> = services
+        .iter()
+        .flat_map(|s| {
+            s.rejected
+                .iter()
+                .map(move |(&reason, &count)| (s, reason, count))
+        })
+        .collect();
+    if rejections.is_empty() {
+        return;
+    }
+    write_header(
+        out,
+        "hawse_service_rejected_total",
+        "Total visitors or datagrams rejected per service, protocol, and reason.",
+        "counter",
+    );
+    for (s, reason, count) in rejections {
+        let _ = writeln!(
+            out,
+            "hawse_service_rejected_total{{client=\"{}\",service=\"{}\",protocol=\"{}\",reason=\"{}\"}} {count}",
+            escape_label(&s.client),
+            escape_label(&s.service),
+            protocol_str(s.protocol),
+            escape_label(reason)
+        );
+    }
 }
 
 /// A bound TCP listener ready to serve Prometheus scrapes on `/metrics`.
@@ -781,7 +803,7 @@ mod tests {
         assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
         assert!(head.contains("Content-Length: "));
         assert!(!head.contains("Content-Length: 0\r\n"));
-        assert!(body.is_empty());
+        assert_eq!(body, "");
     }
 
     #[tokio::test]
@@ -848,6 +870,6 @@ mod tests {
             .await
             .expect("still open past deadline")
             .unwrap();
-        assert!(rest.is_empty());
+        assert_eq!(rest, b"");
     }
 }

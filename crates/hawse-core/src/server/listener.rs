@@ -106,47 +106,18 @@ pub async fn serve(
         let metrics = Arc::clone(&metrics);
         tasks.spawn(async move {
             let _permit = permit;
-            let (mut send, recv) = match transport.open_bi().await {
-                Ok(streams) => streams,
-                Err(err) => {
-                    metrics.rejected(RejectReason::StreamOpenFailed);
-                    tracing::debug!(%visitor, err = %chain(&err), "cannot open stream");
-                    socket.abort();
-                    return;
-                }
-            };
-            let header = StreamHeader {
-                service_id,
-                visitor,
-                listener: listener_addr,
-            };
-            if let Err(err) = write_frame(&mut send, &StreamOpen::Visitor(header)).await {
-                metrics.rejected(RejectReason::StreamOpenFailed);
-                tracing::debug!(%visitor, err = %chain(&err), "header write failed");
-                socket.abort();
-                return;
-            }
-            let _open = metrics.open();
-            let started = Instant::now();
-            tracing::debug!(service_id, %visitor, "visitor connected");
-            let outcome = pump(socket, send, recv, buffer, Arc::clone(metrics.meter())).await;
-            metrics.observe_duration(started.elapsed());
-            match outcome {
-                Ok(stats) => {
-                    tracing::debug!(%visitor, up = stats.to_stream, down = stats.to_socket, "visitor done");
-                }
-                Err(err) => {
-                    if err.reset_code() == Some(reset::LOCAL_REFUSED) {
-                        metrics.rejected(RejectReason::LocalRefused);
-                    }
-                    tracing::debug!(
-                        %visitor,
-                        reset = err.reset_code().map(reset::name),
-                        err = %chain(&err),
-                        "visitor ended"
-                    );
-                }
-            }
+            forward_visitor(
+                transport,
+                socket,
+                StreamHeader {
+                    service_id,
+                    visitor,
+                    listener: listener_addr,
+                },
+                buffer,
+                metrics,
+            )
+            .await;
         });
     }
     // Releasing before the socket is gone would let the next bind claim a port still in use.
@@ -157,4 +128,51 @@ pub async fn serve(
         .expect("port allocator lock")
         .release(port);
     drop(bound);
+}
+
+async fn forward_visitor(
+    transport: Arc<dyn Transport>,
+    socket: tokio::net::TcpStream,
+    header: StreamHeader,
+    buffer: usize,
+    metrics: Arc<ServiceMetrics>,
+) {
+    let visitor = header.visitor;
+    let service_id = header.service_id;
+    let (mut send, recv) = match transport.open_bi().await {
+        Ok(streams) => streams,
+        Err(err) => {
+            metrics.rejected(RejectReason::StreamOpenFailed);
+            tracing::debug!(%visitor, err = %chain(&err), "cannot open stream");
+            socket.abort();
+            return;
+        }
+    };
+    if let Err(err) = write_frame(&mut send, &StreamOpen::Visitor(header)).await {
+        metrics.rejected(RejectReason::StreamOpenFailed);
+        tracing::debug!(%visitor, err = %chain(&err), "header write failed");
+        socket.abort();
+        return;
+    }
+    let _open = metrics.open();
+    let started = Instant::now();
+    tracing::debug!(service_id, %visitor, "visitor connected");
+    let outcome = pump(socket, send, recv, buffer, Arc::clone(metrics.meter())).await;
+    metrics.observe_duration(started.elapsed());
+    match outcome {
+        Ok(stats) => {
+            tracing::debug!(%visitor, up = stats.to_stream, down = stats.to_socket, "visitor done");
+        }
+        Err(err) => {
+            if err.reset_code() == Some(reset::LOCAL_REFUSED) {
+                metrics.rejected(RejectReason::LocalRefused);
+            }
+            tracing::debug!(
+                %visitor,
+                reset = err.reset_code().map(reset::name),
+                err = %chain(&err),
+                "visitor ended"
+            );
+        }
+    }
 }

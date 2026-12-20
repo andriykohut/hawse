@@ -1214,3 +1214,148 @@ fn a_server_whose_stderr_is_not_the_terminal_reloads_on_sighup() {
     wait_for_line(&lines, "config reloaded");
     assert!(server.0.try_wait().unwrap().is_none(), "stopped on SIGHUP");
 }
+
+fn scrape_metrics(port: u16, expected_line: &str) -> (String, String) {
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        let mut scrape = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        scrape
+            .write_all(b"GET /metrics HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .unwrap();
+        let mut raw = String::new();
+        scrape.read_to_string(&mut raw).unwrap();
+        if raw.contains(expected_line) {
+            let (head, body) = raw.split_once("\r\n\r\n").unwrap();
+            return (head.to_owned(), body.to_owned());
+        }
+        assert!(Instant::now() < deadline, "metrics never settled:\n{raw}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+#[test]
+fn server_serves_prometheus_metrics_when_configured() {
+    let dir = tempfile::tempdir().unwrap();
+    let server_key = keygen(&dir.path().join("server.key"));
+    let client_key = keygen(&dir.path().join("client.key"));
+    let server_port = free_listen_port();
+    let metrics_port = free_tcp_port();
+    let public_port = free_public_port(Kind::Tcp);
+
+    let echo = TcpListener::bind("127.0.0.1:0").unwrap();
+    let echo_addr = echo.local_addr().unwrap();
+    std::thread::spawn(move || {
+        for socket in echo.incoming().flatten() {
+            std::thread::spawn(move || {
+                let mut reader = socket.try_clone().unwrap();
+                let mut writer = socket;
+                let _ = std::io::copy(&mut reader, &mut writer);
+                let _ = writer.shutdown(std::net::Shutdown::Write);
+            });
+        }
+    });
+
+    let server_cfg = dir.path().join("server.toml");
+    fs::write(
+        &server_cfg,
+        format!(
+            "listen = \"127.0.0.1:{server_port}\"\n\
+             key = \"server.key\"\n\
+             \n\
+             [metrics]\n\
+             listen = \"127.0.0.1:{metrics_port}\"\n\
+             \n\
+             [clients.laptop]\n\
+             key = \"{client_key}\"\n\
+             ports = [\"{public_port}\"]\n"
+        ),
+    )
+    .unwrap();
+
+    let client_cfg = dir.path().join("client.toml");
+    fs::write(
+        &client_cfg,
+        format!(
+            "server = \"127.0.0.1:{server_port}\"\n\
+             server_key = \"{server_key}\"\n\
+             key = \"client.key\"\n\
+             \n\
+             [expose.echo]\n\
+             local = \"{echo_addr}\"\n\
+             port = {public_port}\n"
+        ),
+    )
+    .unwrap();
+
+    let mut server = Proc(
+        hawse()
+            .args(["server", "--config"])
+            .arg(&server_cfg)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    wait_for_line(&stderr_lines(&mut server.0), "serving prometheus metrics");
+
+    let mut client = Proc(
+        hawse()
+            .args(["client", "--config"])
+            .arg(&client_cfg)
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap(),
+    );
+    wait_for_line(&stderr_lines(&mut client.0), &format!(":{public_port}"));
+
+    let mut visitor = TcpStream::connect(("127.0.0.1", public_port)).unwrap();
+    let payload = [b'm'; 32];
+    visitor.write_all(&payload).unwrap();
+    visitor.shutdown(std::net::Shutdown::Write).unwrap();
+    let mut got = Vec::new();
+    visitor.read_to_end(&mut got).unwrap();
+    assert_eq!(got, payload);
+    drop(visitor);
+
+    let (head, body) = scrape_metrics(
+        metrics_port,
+        "hawse_service_connections_open{client=\"laptop\",service=\"echo\",protocol=\"tcp\"} 0\n",
+    );
+    assert!(head.starts_with("HTTP/1.1 200 OK\r\n"), "{head}");
+    assert!(
+        head.contains("Content-Type: text/plain; version=0.0.4; charset=utf-8\r\n"),
+        "{head}"
+    );
+    for expected in [
+        "hawse_build_info{version=",
+        "hawse_client_connected{client=\"laptop\"} 1\n",
+        "hawse_service_bytes_total{client=\"laptop\",service=\"echo\",protocol=\"tcp\",direction=\"in\"} 32\n",
+        "hawse_service_bytes_total{client=\"laptop\",service=\"echo\",protocol=\"tcp\",direction=\"out\"} 32\n",
+        "hawse_service_connections_total{client=\"laptop\",service=\"echo\",protocol=\"tcp\"} 1\n",
+    ] {
+        assert!(body.contains(expected), "missing `{expected}` in:\n{body}");
+    }
+}
+
+#[test]
+fn server_fails_to_start_when_metrics_port_is_taken() {
+    let dir = tempfile::tempdir().unwrap();
+    let held = TcpListener::bind("127.0.0.1:0").unwrap();
+    let held_addr = held.local_addr().unwrap();
+    let listen_port = free_listen_port();
+
+    let out = hawse()
+        .args(["server", "--config"])
+        .arg(dir.path().join("missing.toml"))
+        .args(["--listen", &format!("127.0.0.1:{listen_port}")])
+        .args(["--metrics", &held_addr.to_string()])
+        .stderr(Stdio::piped())
+        .output()
+        .unwrap();
+
+    assert!(!out.status.success(), "server started despite taken port");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("cannot bind the metrics endpoint"),
+        "{stderr}"
+    );
+}

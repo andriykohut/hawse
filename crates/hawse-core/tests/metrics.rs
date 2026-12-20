@@ -19,7 +19,10 @@ async fn wait_for(timeout: Duration, mut pred: impl FnMut() -> bool) {
         if pred() {
             return;
         }
-        assert!(Instant::now() < deadline, "condition not met within {timeout:?}");
+        assert!(
+            Instant::now() < deadline,
+            "condition not met within {timeout:?}"
+        );
         sleep(Duration::from_millis(10)).await;
     }
 }
@@ -45,7 +48,12 @@ async fn expect_bounds(
     ports
 }
 
-fn find_service<'a>(snap: &'a Snapshot, client: &str, service: &str, kind: Kind) -> &'a ServiceSnapshot {
+fn find_service<'a>(
+    snap: &'a Snapshot,
+    client: &str,
+    service: &str,
+    kind: Kind,
+) -> &'a ServiceSnapshot {
     snap.services
         .iter()
         .find(|s| s.client == client && s.service == service && s.protocol == kind)
@@ -94,7 +102,9 @@ async fn tcp_service_records_bytes_connections_duration_and_rejections() {
     drop(stream);
 
     // Allowlist rejection.
-    let mut denied = TcpStream::connect(("127.0.0.1", blocked_port)).await.unwrap();
+    let mut denied = TcpStream::connect(("127.0.0.1", blocked_port))
+        .await
+        .unwrap();
     let mut buf = [0u8; 8];
     let _ = denied.read(&mut buf).await;
 
@@ -142,7 +152,8 @@ async fn tcp_service_records_bytes_connections_duration_and_rejections() {
     assert_eq!(snap.clients[0].transport, Some(TransportKind::Quic));
     assert!(snap.clients[0].rtt_seconds.is_some());
     assert_eq!(
-        snap.client_sessions.get(&("nas".to_owned(), TransportKind::Quic)),
+        snap.client_sessions
+            .get(&("nas".to_owned(), TransportKind::Quic)),
         Some(&1)
     );
 
@@ -231,7 +242,8 @@ async fn udp_service_records_bytes_datagrams_allowlist_and_balanced_sessions() {
     assert_eq!(echo.datagrams_in, dgrams_before);
     assert!(!snap.clients[0].connected);
     assert_eq!(
-        snap.client_disconnects.get(&("nas".to_owned(), "peer_left")),
+        snap.client_disconnects
+            .get(&("nas".to_owned(), "peer_left")),
         Some(&1)
     );
 
@@ -250,9 +262,9 @@ async fn tcp_fallback_session_reports_ping_pong_rtt() {
 
     wait_for(Duration::from_secs(5), || {
         let snap = server.metrics.snapshot();
-        snap.clients
-            .first()
-            .is_some_and(|c| c.connected && c.transport == Some(TransportKind::Tcp) && c.rtt_seconds.is_some())
+        snap.clients.first().is_some_and(|c| {
+            c.connected && c.transport == Some(TransportKind::Tcp) && c.rtt_seconds.is_some()
+        })
     })
     .await;
 
@@ -284,7 +296,12 @@ async fn auth_failures_record_unknown_key_bad_hello_handshake_and_rate_limit() {
     wait_for(Duration::from_secs(5), || {
         let snap = server.metrics.snapshot();
         snap.auth_failures.get("unknown_key") == Some(&1)
-            && snap.auth_failures.get("handshake_failed").copied().unwrap_or(0) >= 1
+            && snap
+                .auth_failures
+                .get("handshake_failed")
+                .copied()
+                .unwrap_or(0)
+                >= 1
     })
     .await;
 
@@ -311,7 +328,8 @@ async fn auth_failures_record_unknown_key_bad_hello_handshake_and_rate_limit() {
     let server2 = common::start_server(&cfg2, &server_id);
     let (cert, key) = stranger_id.certificate().unwrap();
     let endpoint = hawse_core::transport::quic::dialer(
-        hawse_core::tls::client_config(cert, key, server2.key, hawse_core::tls::provider()).unwrap(),
+        hawse_core::tls::client_config(cert, key, server2.key, hawse_core::tls::provider())
+            .unwrap(),
         hawse_core::transport::quic::Tuning::CLIENT,
         server2.addr,
     )
@@ -389,7 +407,8 @@ async fn counters_stay_monotonic_across_reconnect_and_reload_drops_removed_clien
     assert_eq!(echo.bytes_out, 50);
     assert_eq!(echo.connections_total, 2);
     assert_eq!(
-        snap.client_sessions.get(&("nas".to_owned(), TransportKind::Quic)),
+        snap.client_sessions
+            .get(&("nas".to_owned(), TransportKind::Quic)),
         Some(&2)
     );
 
@@ -405,7 +424,7 @@ async fn counters_stay_monotonic_across_reconnect_and_reload_drops_removed_clien
     .await;
 
     let snap = server.metrics.snapshot();
-    assert!(snap.clients.is_empty());
+    assert_eq!(snap.clients, []);
     assert!(!find_service(&snap, "nas", "echo", Kind::Tcp).show_open);
     assert_eq!(find_service(&snap, "nas", "echo", Kind::Tcp).bytes_in, 50);
 
