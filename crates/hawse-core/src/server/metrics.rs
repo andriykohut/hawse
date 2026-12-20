@@ -26,6 +26,15 @@ pub const DURATION_BUCKETS: [f64; 17] = [
 /// Sentinel value for an atomic nanosecond RTT slot that has not recorded a sample yet.
 pub const NO_RTT: u64 = u64::MAX;
 
+/// Maximum distinct named `(service, protocol)` entries retained per client. Further service names
+/// aggregate into [`OVERFLOW_SERVICE`] so a compromised client key cannot grow server memory or
+/// Prometheus cardinality without bound.
+pub const MAX_SERVICES_PER_CLIENT: usize = 256;
+
+/// Service label used when a client exceeds [`MAX_SERVICES_PER_CLIENT`]. Valid service names only
+/// contain `[a-z0-9-]`, so `_other` cannot collide with a real service.
+pub const OVERFLOW_SERVICE: &str = "_other";
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum AuthFailure {
     RateLimited,
@@ -374,7 +383,23 @@ impl ServerMetrics {
             return Arc::clone(metrics);
         }
         let mut services = self.services.write().expect("metrics lock");
-        Arc::clone(services.entry(key).or_default())
+        if let Some(metrics) = services.get(&key) {
+            return Arc::clone(metrics);
+        }
+        let client_named = services
+            .keys()
+            .filter(|k| k.client == client && k.service != OVERFLOW_SERVICE)
+            .count();
+        let target = if client_named >= MAX_SERVICES_PER_CLIENT {
+            ServiceKey {
+                client: client.to_owned(),
+                service: OVERFLOW_SERVICE.to_owned(),
+                protocol,
+            }
+        } else {
+            key
+        };
+        Arc::clone(services.entry(target).or_default())
     }
 
     pub fn snapshot(&self, policy: &Policy, live: &[(PublicKey, LiveInfo)]) -> Snapshot {
@@ -732,5 +757,57 @@ mod tests {
                 .as_str(),
             "duplicate_hello"
         );
+    }
+
+    #[test]
+    fn services_past_per_client_cap_aggregate_into_overflow_bucket() {
+        let metrics = ServerMetrics::new(1_700_000_000, None);
+        let first = metrics.service("nas", "s0", Kind::Tcp);
+        for i in 1..MAX_SERVICES_PER_CLIENT {
+            metrics.service("nas", &format!("s{i}"), Kind::Tcp);
+        }
+
+        // Re-fetching an existing named service still returns its own entry.
+        assert!(Arc::ptr_eq(
+            &first,
+            &metrics.service("nas", "s0", Kind::Tcp)
+        ));
+
+        // Further distinct service names for the same client land in `_other`.
+        let extra_a = metrics.service("nas", "overflow-a", Kind::Tcp);
+        let extra_b = metrics.service("nas", "overflow-b", Kind::Tcp);
+        assert!(Arc::ptr_eq(&extra_a, &extra_b));
+        extra_a.bytes_in(10);
+        extra_b.bytes_in(25);
+
+        let extra_udp = metrics.service("nas", "overflow-udp", Kind::Udp);
+        extra_udp.datagram_in(40);
+
+        // Another client keeps its own quota unaffected.
+        metrics.service("laptop", "web", Kind::Tcp).bytes_in(7);
+
+        let snap = metrics.snapshot(&Policy::default(), &[]);
+        let nas_services: Vec<_> = snap.services.iter().filter(|s| s.client == "nas").collect();
+        assert_eq!(nas_services.len(), MAX_SERVICES_PER_CLIENT + 2);
+
+        let tcp_other = nas_services
+            .iter()
+            .find(|s| s.service == OVERFLOW_SERVICE && s.protocol == Kind::Tcp)
+            .expect("missing tcp overflow bucket");
+        assert_eq!(tcp_other.bytes_in, 35);
+
+        let udp_other = nas_services
+            .iter()
+            .find(|s| s.service == OVERFLOW_SERVICE && s.protocol == Kind::Udp)
+            .expect("missing udp overflow bucket");
+        assert_eq!(udp_other.datagrams_in, 1);
+        assert_eq!(udp_other.bytes_in, 40);
+
+        let laptop_web = snap
+            .services
+            .iter()
+            .find(|s| s.client == "laptop" && s.service == "web")
+            .expect("other client should not overflow");
+        assert_eq!(laptop_web.bytes_in, 7);
     }
 }
