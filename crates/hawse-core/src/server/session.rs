@@ -1053,6 +1053,9 @@ mod tests {
         fn kind(&self) -> crate::transport::TransportKind {
             crate::transport::TransportKind::Quic
         }
+        fn rtt(&self) -> Option<Duration> {
+            None
+        }
     }
 
     #[tokio::test]

@@ -1,5 +1,6 @@
 mod limiter;
 mod listener;
+pub mod metrics;
 pub mod policy;
 pub mod ports;
 mod session;

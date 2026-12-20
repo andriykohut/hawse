@@ -269,6 +269,10 @@ impl Transport for QuicTransport {
     fn kind(&self) -> TransportKind {
         TransportKind::Quic
     }
+
+    fn rtt(&self) -> Option<Duration> {
+        Some(self.0.rtt())
+    }
 }
 
 pub fn peer_key(conn: &Connection) -> Option<PublicKey> {

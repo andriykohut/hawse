@@ -651,3 +651,11 @@ async fn resetting_a_yamux_send_half_fails_the_peers_read() {
     assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset, "{err:?}");
     assert_eq!(got, b"hi");
 }
+
+#[tokio::test]
+async fn quic_transport_reports_rtt_and_tcp_transport_reports_none() {
+    let quic = common::quic_pair().await;
+    let tcp = common::tcp_pair().await;
+    assert!(quic.server_transport().rtt().is_some());
+    assert!(tcp.server.rtt().is_none());
+}
