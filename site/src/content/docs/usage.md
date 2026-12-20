@@ -83,7 +83,7 @@ each of a client's services in the panel's rows and its bytes per second.
 
 For Prometheus scraping on the server, set `[metrics] listen = "127.0.0.1:9433"`
 in `server.toml` (or pass `hawse server --metrics ADDR`) to expose `/metrics`
-over HTTP; see [Configuration](/hawse/configuration/).
+over HTTP; see [Metrics](/hawse/metrics/).
 
 Both ends read their config again when the file changes, and on SIGHUP. The
 server takes up `[clients.*]` without touching the other sessions: a client

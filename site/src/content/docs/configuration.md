@@ -238,9 +238,5 @@ front it with a reverse proxy. `hawse server --metrics ADDR` overrides
 `metrics.listen` for that run, and changing the address in `server.toml` takes
 a restart.
 
-The endpoint exports server-wide build info, start time, QUIC receive buffer
-size, and authentication failure counts; per-client connectivity, active
-transport and agent info, tunnel round-trip time, session counts, and
-disconnect reasons; and per-service bytes, open and total connections or UDP
-sessions, TCP connection duration histograms, UDP datagrams, drops and
-evictions, and allowlist, stream-limit or backend rejections.
+[Metrics](/hawse/metrics/) lists the exported metrics, their labels and
+bucket boundaries.

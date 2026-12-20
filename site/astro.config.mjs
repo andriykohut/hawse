@@ -43,6 +43,7 @@ export default defineConfig({
 				{ label: 'Usage', slug: 'usage' },
 				{ label: 'Configuration', slug: 'configuration' },
 				{ label: 'Logging', slug: 'logging' },
+				{ label: 'Metrics', slug: 'metrics' },
 				{ label: 'Measurements', slug: 'measurements' },
 			],
 			plugins: [starlightLinksValidator()],
