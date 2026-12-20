@@ -138,33 +138,34 @@ impl DisconnectReason {
 pub struct DurationHistogram {
     buckets: [AtomicU64; 17],
     count: AtomicU64,
-    sum_nanos: AtomicU64,
+    sum_secs_bits: AtomicU64,
 }
 
 impl DurationHistogram {
     pub fn observe(&self, duration: Duration) {
         let secs = duration.as_secs_f64();
+        // Increment `count` before the bucket with Release, and read buckets before `count` with
+        // Acquire in `snapshot`, so a concurrent scrape never sees a finite bucket exceed `+Inf`.
+        self.count.fetch_add(1, Ordering::Release);
         if let Some(idx) = DURATION_BUCKETS.iter().position(|&le| secs <= le) {
-            self.buckets[idx].fetch_add(1, Ordering::Relaxed);
+            self.buckets[idx].fetch_add(1, Ordering::Release);
         }
-        self.count.fetch_add(1, Ordering::Relaxed);
-        let nanos = u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX);
-        self.sum_nanos.fetch_add(nanos, Ordering::Relaxed);
+        let _ = self
+            .sum_secs_bits
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |bits| {
+                Some((f64::from_bits(bits) + secs).to_bits())
+            });
     }
 
-    #[allow(
-        clippy::cast_precision_loss,
-        reason = "Prometheus sums are f64 seconds; precision beyond 53 bits of nanoseconds (~104 days) is negligible"
-    )]
     pub fn snapshot(&self) -> HistogramSnapshot {
         let mut cumulative = 0u64;
         let mut buckets = [(0.0, 0u64); 17];
         for (i, &le) in DURATION_BUCKETS.iter().enumerate() {
-            cumulative += self.buckets[i].load(Ordering::Relaxed);
+            cumulative += self.buckets[i].load(Ordering::Acquire);
             buckets[i] = (le, cumulative);
         }
-        let count = self.count.load(Ordering::Relaxed);
-        let sum_seconds = self.sum_nanos.load(Ordering::Relaxed) as f64 / 1_000_000_000.0;
+        let count = self.count.load(Ordering::Acquire);
+        let sum_seconds = f64::from_bits(self.sum_secs_bits.load(Ordering::Relaxed));
         HistogramSnapshot {
             buckets,
             count,
@@ -541,6 +542,53 @@ mod tests {
             "{}",
             snap.sum_seconds
         );
+    }
+
+    #[test]
+    fn histogram_sum_does_not_wrap_past_u64_nanos() {
+        let hist = DurationHistogram::default();
+        // Two observations totalling >30e9 seconds exceed u64::MAX nanoseconds (~18.4e9 s).
+        hist.observe(Duration::from_secs(15_000_000_001));
+        hist.observe(Duration::from_secs(15_000_000_001));
+        let snap = hist.snapshot();
+        assert_eq!(snap.count, 2);
+        assert!(
+            snap.sum_seconds >= 29_999_999_000.0,
+            "sum wrapped: {}",
+            snap.sum_seconds
+        );
+    }
+
+    #[test]
+    fn histogram_snapshot_is_always_monotonic_under_concurrent_observations() {
+        use std::sync::atomic::AtomicBool;
+
+        let hist = Arc::new(DurationHistogram::default());
+        let done = Arc::new(AtomicBool::new(false));
+        let writer = {
+            let hist = Arc::clone(&hist);
+            let done = Arc::clone(&done);
+            std::thread::spawn(move || {
+                for i in 0..50_000u64 {
+                    hist.observe(Duration::from_millis(i % 5_000));
+                }
+                done.store(true, Ordering::Release);
+            })
+        };
+        while !done.load(Ordering::Acquire) {
+            let snap = hist.snapshot();
+            let mut prev = 0;
+            for (_, cumulative) in snap.buckets {
+                assert!(cumulative >= prev);
+                prev = cumulative;
+            }
+            assert!(
+                prev <= snap.count,
+                "finite bucket sum {prev} exceeded +Inf count {}",
+                snap.count
+            );
+        }
+        writer.join().unwrap();
     }
 
     #[test]

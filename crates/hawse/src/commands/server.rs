@@ -33,6 +33,9 @@ fn load(
         cfg.listen = listen;
     }
     if let Some(metrics) = metrics {
+        if metrics.port() == 0 {
+            return Err(LoadError::Invalid(ConfigError::MetricsPort));
+        }
         cfg.metrics.listen = Some(metrics);
     }
     Ok((cfg, located))
@@ -311,5 +314,17 @@ mod tests {
             None
         };
         assert_eq!(raised(limit(Some(256), None)), Some(limit(to, None)));
+    }
+
+    #[test]
+    fn load_rejects_a_zero_metrics_port_from_cli() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = load(
+            &dir.path().join("missing.toml"),
+            None,
+            Some("127.0.0.1:0".parse().unwrap()),
+        )
+        .unwrap_err();
+        assert_matches!(err, LoadError::Invalid(ConfigError::MetricsPort));
     }
 }

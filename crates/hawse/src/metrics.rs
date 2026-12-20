@@ -1,9 +1,10 @@
 //! Prometheus text exposition (`0.0.4`) renderer and minimal async HTTP/1.1 `/metrics` server.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::io;
-use std::net::{SocketAddr, TcpListener as StdListener};
-use std::sync::Arc;
+use std::net::{IpAddr, SocketAddr, TcpListener as StdListener};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use hawse_core::server::Metrics;
@@ -16,6 +17,7 @@ use tokio::task::JoinSet;
 use tokio::time::{Instant, timeout_at};
 
 const MAX_CONCURRENT: usize = 64;
+const MAX_PER_IP: usize = 8;
 const HEADER_LIMIT: usize = 8192;
 const REQUEST_WAIT: Duration = Duration::from_secs(5);
 const PROMETHEUS_CONTENT_TYPE: &str = "text/plain; version=0.0.4; charset=utf-8";
@@ -464,25 +466,68 @@ impl Bound {
         };
         let snapshot = Arc::new(snapshot);
         let slots = Arc::new(Semaphore::new(MAX_CONCURRENT));
+        let per_ip = Arc::new(IpSlots::default());
         let mut tasks = JoinSet::new();
         loop {
-            let Ok(permit) = Arc::clone(&slots).acquire_owned().await else {
-                return;
-            };
             match listener.accept().await {
-                Ok((stream, _)) => {
+                Ok((stream, peer)) => {
                     while tasks.try_join_next().is_some() {}
+                    let Ok(permit) = Arc::clone(&slots).try_acquire_owned() else {
+                        continue;
+                    };
+                    let Some(ip_permit) = per_ip.try_acquire(peer.ip().to_canonical()) else {
+                        continue;
+                    };
                     let snapshot = Arc::clone(&snapshot);
                     tasks.spawn(async move {
                         let _permit = permit;
+                        let _ip_permit = ip_permit;
                         handle(stream, &*snapshot).await;
                     });
                 }
                 Err(err) => {
-                    drop(permit);
                     tracing::warn!(%err, "cannot accept on the metrics endpoint");
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct IpSlots {
+    active: Mutex<HashMap<IpAddr, usize>>,
+}
+
+impl IpSlots {
+    fn try_acquire(self: &Arc<Self>, ip: IpAddr) -> Option<IpPermit> {
+        let mut active = self.active.lock().expect("metrics ip slots lock");
+        let count = active.entry(ip).or_insert(0);
+        if *count >= MAX_PER_IP {
+            return None;
+        }
+        *count += 1;
+        Some(IpPermit {
+            slots: Arc::clone(self),
+            ip,
+        })
+    }
+}
+
+struct IpPermit {
+    slots: Arc<IpSlots>,
+    ip: IpAddr,
+}
+
+impl Drop for IpPermit {
+    fn drop(&mut self) {
+        let Ok(mut active) = self.slots.active.lock() else {
+            return;
+        };
+        if let Some(count) = active.get_mut(&self.ip) {
+            *count -= 1;
+            if *count == 0 {
+                active.remove(&self.ip);
             }
         }
     }
@@ -850,26 +895,55 @@ mod tests {
         clippy::await_holding_lock,
         reason = "the guard holds off other tests, which run on runtimes of their own"
     )]
-    #[tokio::test(start_paused = true)]
+    #[tokio::test]
     async fn silent_client_is_dropped_at_deadline() {
         let _not_spawning = crate::tests::not_spawning();
         let addr = spawn_metrics();
         let silent = StdTcpStream::connect(addr).unwrap();
         silent.set_nonblocking(true).unwrap();
-        // Make one real request so the accept loop has taken `silent` in and started its timer.
+        // Make one real request while time is running so loopback TCP I/O cannot trigger
+        // paused-time auto-advance before `silent`'s handler starts.
         let reply = send_raw(addr, b"GET /metrics HTTP/1.1\r\n\r\n").await;
         assert!(reply.starts_with("HTTP/1.1 200 OK\r\n"));
 
-        tokio::time::sleep(REQUEST_WAIT.saturating_sub(Duration::from_millis(1))).await;
+        tokio::time::pause();
+        tokio::time::sleep(REQUEST_WAIT.saturating_sub(Duration::from_millis(100))).await;
         let open = (&silent).read(&mut [0; 1]).unwrap_err();
         assert_eq!(open.kind(), std::io::ErrorKind::WouldBlock);
 
+        tokio::time::sleep(Duration::from_millis(200)).await;
         let mut silent = TcpStream::from_std(silent).unwrap();
         let mut rest = Vec::new();
-        timeout(Duration::from_millis(2), silent.read_to_end(&mut rest))
+        timeout(Duration::from_millis(200), silent.read_to_end(&mut rest))
             .await
             .expect("still open past deadline")
             .unwrap();
         assert_eq!(rest, b"");
+    }
+
+    #[tokio::test]
+    async fn excess_idle_connections_from_one_peer_are_shed_immediately() {
+        let addr = spawn_metrics();
+        let mut held = Vec::new();
+        for _ in 0..(MAX_CONCURRENT + 16) {
+            held.push(TcpStream::connect(addr).await.unwrap());
+        }
+        // Connections past the per-IP cap must be closed promptly without waiting out REQUEST_WAIT.
+        let last = held.last_mut().unwrap();
+        let mut buf = [0u8; 16];
+        let n = timeout(Duration::from_millis(500), last.read(&mut buf))
+            .await
+            .expect("excess idle connection was not shed promptly")
+            .unwrap();
+        assert_eq!(n, 0);
+        // Dropping the held idle connections frees every slot so a real scrape succeeds.
+        drop(held);
+        let reply = timeout(
+            Duration::from_secs(1),
+            send_raw(addr, b"GET /metrics HTTP/1.1\r\n\r\n"),
+        )
+        .await
+        .expect("scrape timed out after idle connections dropped");
+        assert!(reply.starts_with("HTTP/1.1 200 OK\r\n"), "{reply}");
     }
 }
