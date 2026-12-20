@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::io;
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use hawse_proto::key::PublicKey;
@@ -15,6 +16,7 @@ use tokio_util::sync::{CancellationToken, DropGuard};
 use tokio_util::task::TaskTracker;
 use tracing::Instrument as _;
 
+use super::metrics::{AuthFailure, NO_RTT};
 use super::policy::{Grant, Policy};
 use super::udp::{self, UdpService, UdpServices};
 use super::{AGENT, Event, Live, Shared, Unproven, listener};
@@ -50,6 +52,7 @@ pub async fn run(
 ) {
     let Some(key) = transport.peer_key() else {
         shared.auth_failed(remote.ip());
+        shared.metrics.auth_failed(AuthFailure::BadHello);
         transport.close(CloseReason::NoKey);
         return;
     };
@@ -74,6 +77,7 @@ pub async fn run(
         if stranger {
             shared.auth_failed(remote.ip());
         }
+        shared.metrics.auth_failed(AuthFailure::BadHello);
         transport.close(CloseReason::NoHello);
         return;
     };
@@ -81,6 +85,7 @@ pub async fn run(
         if stranger {
             shared.auth_failed(remote.ip());
         }
+        shared.metrics.auth_failed(AuthFailure::BadHello);
         transport.close(CloseReason::BadHello);
         return;
     };
@@ -115,6 +120,10 @@ pub async fn run(
             cancel: cancel.child_token(),
             done: CancellationToken::new(),
             remote,
+            transport: transport.kind(),
+            agent: agent.clone(),
+            quic_transport: Arc::clone(&transport),
+            ping_rtt_nanos: AtomicU64::new(NO_RTT),
         });
         let (claim, previous) = Claim::stake(Arc::clone(&shared), key, live);
         if let Some(previous) = previous {
@@ -159,6 +168,7 @@ pub async fn run(
 /// Logged with the table to paste, since the key is not one a person can be asked to type.
 fn denied(shared: &Shared, key: PublicKey, remote: SocketAddr) {
     tracing::info!(%key, %remote, "denied unknown key. to authorize it, add to server.toml:\n[clients.NAME]\nkey = \"{key}\"");
+    shared.metrics.auth_failed(AuthFailure::UnknownKey);
     let _ = shared.events.send(Event::Denied { key, remote });
 }
 
@@ -170,12 +180,23 @@ fn connected(
     agent: String,
 ) {
     tracing::info!(%agent, "client connected");
+    shared.metrics.client_session(client, transport.kind());
     let _ = shared.events.send(Event::Connected {
         client: client.to_owned(),
         remote,
         transport: transport.kind(),
         agent,
     });
+}
+
+fn answered_pong(nonce: u64, pinged: &mut Option<(u64, Instant)>) -> Option<Duration> {
+    match *pinged {
+        Some((sent, at)) if sent == nonce => {
+            *pinged = None;
+            Some(at.elapsed())
+        }
+        _ => None,
+    }
 }
 
 /// A session's hold on its key. Dropping it signals that the session is done with its ports, then
@@ -283,6 +304,9 @@ impl Session {
 
     fn ended(&self, reason: CloseReason) {
         tracing::info!(reason = reason.as_str(), "session ended");
+        self.shared
+            .metrics
+            .client_disconnected(&self.grant.name, reason);
         self.tell(Event::Ended {
             client: self.grant.name.clone(),
             reason: reason.as_str(),
@@ -309,6 +333,7 @@ impl Session {
         ping.set_missed_tick_behavior(MissedTickBehavior::Delay);
         let mut last_heard = Instant::now();
         let mut nonce = 0u64;
+        let mut pinged: Option<(u64, Instant)> = None;
         let mut told = None;
         let mut end = None;
         // What a reload left to tell the client, one message a turn.
@@ -342,6 +367,7 @@ impl Session {
                 }
                 _ = ping.tick() => {
                     nonce += 1;
+                    pinged = Some((nonce, Instant::now()));
                     Some(ServerMessage::Ping { nonce })
                 }
                 // `shared` holds the sender, so this never fails. Neither this arm nor the next runs
@@ -375,7 +401,15 @@ impl Session {
                             None
                         }
                         ClientMessage::Ping { nonce } => Some(ServerMessage::Pong { nonce }),
-                        ClientMessage::Pong { .. } => None,
+                        ClientMessage::Pong { nonce } => {
+                            if let Some(rtt) = answered_pong(nonce, &mut pinged) {
+                                let nanos = u64::try_from(rtt.as_nanos())
+                                    .unwrap_or(NO_RTT - 1)
+                                    .min(NO_RTT - 1);
+                                self.claim.live.ping_rtt_nanos.store(nanos, Ordering::Relaxed);
+                            }
+                            None
+                        }
                         ClientMessage::Hello { .. } => break CloseReason::DuplicateHello,
                     }
                 }
@@ -478,6 +512,8 @@ impl Session {
                     Ok(opened) => opened,
                     Err(reason) => return failed(reason),
                 };
+                let metrics = self.shared.metrics.service(&self.grant.name, service, kind);
+                let bound = metrics.bind();
                 self.tasks.spawn(listener::serve(
                     Arc::clone(&self.transport),
                     listener,
@@ -485,6 +521,8 @@ impl Session {
                         service_id: id,
                         port,
                         allow,
+                        metrics,
+                        bound,
                     },
                     Arc::clone(&self.shared),
                     Arc::clone(&self.streams),
@@ -498,6 +536,8 @@ impl Session {
                     Ok(opened) => opened,
                     Err(reason) => return failed(reason),
                 };
+                let metrics = self.shared.metrics.service(&self.grant.name, service, kind);
+                let bound_guard = metrics.bind();
                 let bound = Arc::new(UdpService::new(
                     id,
                     service.to_owned(),
@@ -506,6 +546,8 @@ impl Session {
                     Arc::clone(&self.shared),
                     allow,
                     proxy_protocol,
+                    metrics,
+                    bound_guard,
                 ));
                 self.udp
                     .write()
@@ -774,6 +816,10 @@ mod tests {
             cancel: CancellationToken::new(),
             done: CancellationToken::new(),
             remote: "127.0.0.1:1".parse().unwrap(),
+            transport: crate::transport::TransportKind::Quic,
+            agent: "test".to_owned(),
+            quic_transport: Arc::clone(&transport),
+            ping_rtt_nanos: AtomicU64::new(NO_RTT),
         });
         let (claim, _) = Claim::stake(Arc::clone(shared), client_id.public_key(), live);
         let session = Session {
@@ -1082,6 +1128,12 @@ mod tests {
             cancel: CancellationToken::new(),
             done: CancellationToken::new(),
             remote: "127.0.0.1:1".parse().unwrap(),
+            transport: crate::transport::TransportKind::Quic,
+            agent: "test".to_owned(),
+            quic_transport: Arc::new(Lost {
+                closed: OnceLock::new(),
+            }),
+            ping_rtt_nanos: AtomicU64::new(NO_RTT),
         });
         let session = tokio::spawn({
             let (shared, live) = (Arc::clone(&shared), Arc::clone(&live));
@@ -1119,5 +1171,16 @@ mod tests {
         let ended = peer.bind("more", Kind::Udp, None).await;
         assert_matches!(ended, ServerMessage::Shutdown { .. });
         expect_closed(&peer, CloseReason::Shutdown).await;
+    }
+
+    #[test]
+    fn only_a_pong_matching_the_latest_ping_updates_rtt() {
+        let at = Instant::now();
+        let mut pinged = Some((7, at));
+        assert_eq!(answered_pong(6, &mut pinged), None);
+        assert_eq!(pinged, Some((7, at)));
+        assert!(answered_pong(7, &mut pinged).is_some());
+        assert_eq!(pinged, None);
+        assert_eq!(answered_pong(7, &mut pinged), None);
     }
 }

@@ -78,7 +78,6 @@ impl SessionTable {
         removed
     }
 
-    #[cfg(test)]
     pub fn len(&self) -> usize {
         self.by_session.len()
     }

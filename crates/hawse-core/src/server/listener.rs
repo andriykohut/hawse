@@ -8,6 +8,7 @@ use tokio::sync::Semaphore;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
+use super::metrics::{BoundGuard, RejectReason, ServiceMetrics};
 use super::{ACCEPT_BACKOFF, Shared, out_of_descriptors};
 use crate::allow::AllowList;
 use crate::error::chain;
@@ -24,6 +25,8 @@ pub struct Public {
     pub service_id: u16,
     pub port: Port,
     pub allow: AllowList,
+    pub metrics: Arc<ServiceMetrics>,
+    pub bound: BoundGuard,
 }
 
 /// Owns `port`'s claim on the allocator for as long as the socket is open.
@@ -43,6 +46,8 @@ pub async fn serve(
         service_id,
         port,
         allow,
+        metrics,
+        bound,
     } = public;
     let buffer = shared.buffer;
     let mut refused = 0u64;
@@ -70,12 +75,14 @@ pub async fn serve(
             }
         };
         if !allow.permits(visitor.ip()) {
+            metrics.rejected(RejectReason::Allowlist);
             tracing::debug!(%visitor, "visitor is not on the service's allow list");
             continue;
         }
         // Taken before the task is spawned: a visitor that waited for a stream would hold its
         // socket and a task while it did, with nothing bounding how many wait.
         let Ok(permit) = Arc::clone(&streams).try_acquire_owned() else {
+            metrics.rejected(RejectReason::StreamLimit);
             refused += 1;
             if reported.is_none_or(|at| at.elapsed() >= REPORT_EVERY) {
                 tracing::warn!(
@@ -96,11 +103,13 @@ pub async fn serve(
         // Held by the task for the whole pump, not just for `open_bi`: on the TCP transport the
         // stream halves do not keep the connection alive, and the last `Arc` dropped ends it.
         let transport = Arc::clone(&transport);
+        let metrics = Arc::clone(&metrics);
         tasks.spawn(async move {
             let _permit = permit;
             let (mut send, recv) = match transport.open_bi().await {
                 Ok(streams) => streams,
                 Err(err) => {
+                    metrics.rejected(RejectReason::StreamOpenFailed);
                     tracing::debug!(%visitor, err = %chain(&err), "cannot open stream");
                     socket.abort();
                     return;
@@ -112,22 +121,31 @@ pub async fn serve(
                 listener: listener_addr,
             };
             if let Err(err) = write_frame(&mut send, &StreamOpen::Visitor(header)).await {
+                metrics.rejected(RejectReason::StreamOpenFailed);
                 tracing::debug!(%visitor, err = %chain(&err), "header write failed");
                 socket.abort();
                 return;
             }
+            let _open = metrics.open();
+            let started = Instant::now();
             tracing::debug!(service_id, %visitor, "visitor connected");
-            // The server shows no figures; its meter is read by nothing.
-            match pump(socket, send, recv, buffer, Arc::default()).await {
+            let outcome = pump(socket, send, recv, buffer, Arc::clone(metrics.meter())).await;
+            metrics.observe_duration(started.elapsed());
+            match outcome {
                 Ok(stats) => {
                     tracing::debug!(%visitor, up = stats.to_stream, down = stats.to_socket, "visitor done");
                 }
-                Err(err) => tracing::debug!(
-                    %visitor,
-                    reset = err.reset_code().map(reset::name),
-                    err = %chain(&err),
-                    "visitor ended"
-                ),
+                Err(err) => {
+                    if err.reset_code() == Some(reset::LOCAL_REFUSED) {
+                        metrics.rejected(RejectReason::LocalRefused);
+                    }
+                    tracing::debug!(
+                        %visitor,
+                        reset = err.reset_code().map(reset::name),
+                        err = %chain(&err),
+                        "visitor ended"
+                    );
+                }
             }
         });
     }
@@ -138,4 +156,5 @@ pub async fn serve(
         .lock()
         .expect("port allocator lock")
         .release(port);
+    drop(bound);
 }
