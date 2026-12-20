@@ -23,10 +23,17 @@ use crate::terminal::{self, Style};
 
 /// Reads `file` and no other: a reload that looked the config up again could find one that has
 /// since appeared somewhere the lookup tries first, which is not the one being watched.
-fn load(file: &Path, listen: Option<SocketAddr>) -> Result<(ServerConfig, Located), LoadError> {
+fn load(
+    file: &Path,
+    listen: Option<SocketAddr>,
+    metrics: Option<SocketAddr>,
+) -> Result<(ServerConfig, Located), LoadError> {
     let (mut cfg, located) = config_file::load_server(Some(file.to_owned()))?;
     if let Some(listen) = listen {
         cfg.listen = listen;
+    }
+    if let Some(metrics) = metrics {
+        cfg.metrics.listen = Some(metrics);
     }
     Ok((cfg, located))
 }
@@ -73,6 +80,7 @@ fn raised(limit: Rlimit) -> Option<Rlimit> {
 pub async fn run(
     config: Option<PathBuf>,
     listen: Option<SocketAddr>,
+    metrics: Option<SocketAddr>,
     terminal: Option<Style>,
 ) -> miette::Result<()> {
     // Each visitor and each connection on its way in holds a descriptor, and systemd starts a
@@ -84,7 +92,7 @@ pub async fn run(
     }
     let located = paths::locate(Role::Server, config);
     let reloads = Reloads::new(located.file.clone());
-    let (cfg, _) = load(&located.file, listen)?;
+    let (cfg, _) = load(&located.file, listen, metrics)?;
     let streams = cfg.limits.streams_in_effect();
     if streams < cfg.limits.streams_per_client {
         tracing::warn!(
@@ -153,7 +161,7 @@ pub async fn run(
     let policy = server.policy();
     tokio::select! {
         () = server.serve(cancel) => {}
-        () = reload(reloads, listen, &cfg, &located, &policy, terminal) => {}
+        () = reload(reloads, listen, metrics, &cfg, &located, &policy, terminal) => {}
     }
     // The status task's hold on the live sessions keeps the server's events open, and the
     // printer ends when they close.
@@ -186,6 +194,7 @@ fn reloaded(started: &ServerConfig, new: &ServerConfig) -> Result<Policy, Config
 async fn reload(
     mut reloads: Reloads,
     listen: Option<SocketAddr>,
+    metrics: Option<SocketAddr>,
     started: &ServerConfig,
     located: &Located,
     policy: &watch::Sender<Policy>,
@@ -193,7 +202,7 @@ async fn reload(
 ) {
     loop {
         reloads.next().await;
-        let cfg = match load(&located.file, listen) {
+        let cfg = match load(&located.file, listen, metrics) {
             // A server started from a file does not fall back to the defaults when the file goes:
             // they authorize nobody.
             Ok((_, found)) if located.exists && !found.exists => {

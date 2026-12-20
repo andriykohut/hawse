@@ -41,12 +41,13 @@ pub enum LoadError {
 /// The top-level keys a client's config has and a server's does not.
 const CLIENT_ONLY: [&str; 4] = ["server", "server_key", "name", "expose"];
 /// The top-level keys a server's config has and a client's does not.
-const SERVER_ONLY: [&str; 6] = [
+const SERVER_ONLY: [&str; 7] = [
     "listen",
     "bind",
     "dynamic_ports",
     "quic_retry",
     "limits",
+    "metrics",
     "clients",
 ];
 
@@ -231,6 +232,10 @@ mod tests {
         assert_eq!(
             help_for::<ClientConfig>(&format!("{CLIENT}[clients.laptop]\nports = [\"80\"]\n")),
             "`clients` belongs in a server's config, read by `hawse server`"
+        );
+        assert_eq!(
+            help_for::<ClientConfig>(&format!("{CLIENT}[metrics]\nlisten = \"127.0.0.1:9433\"\n")),
+            "`metrics` belongs in a server's config, read by `hawse server`"
         );
     }
 

@@ -60,6 +60,9 @@ enum Command {
         /// Override the listen address from the config.
         #[arg(long)]
         listen: Option<SocketAddr>,
+        /// Override the Prometheus metrics listen address from the config.
+        #[arg(long)]
+        metrics: Option<SocketAddr>,
     },
     /// Run the client: connect to a server and expose the configured services.
     Client {
@@ -272,7 +275,11 @@ fn run(
     let runtime = runtime.build().into_diagnostic()?;
     runtime.block_on(async move {
         match cli.command {
-            Command::Server { config, listen } => commands::server::run(config, listen, terminal)
+            Command::Server {
+                config,
+                listen,
+                metrics,
+            } => commands::server::run(config, listen, metrics, terminal)
                 .await
                 .map(|()| ExitCode::SUCCESS),
             Command::Client { config } => commands::client::run(config, terminal).await,
@@ -369,5 +376,16 @@ mod tests {
             choice("hawse --color never check -- --color=always"),
             "Never"
         );
+    }
+
+    #[test]
+    fn server_accepts_a_metrics_address() {
+        let cli = Cli::try_parse_from(["hawse", "server", "--metrics", "127.0.0.1:9433"]).unwrap();
+        match cli.command {
+            Command::Server { metrics, .. } => {
+                assert_eq!(metrics, Some("127.0.0.1:9433".parse().unwrap()));
+            }
+            _ => panic!("expected Server"),
+        }
     }
 }

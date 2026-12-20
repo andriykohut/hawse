@@ -17,6 +17,12 @@ use crate::transport::quic::Tuning;
 
 pub const DEFAULT_PORT: u16 = 4433;
 
+#[derive(Clone, Debug, Default, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, default)]
+pub struct MetricsConfig {
+    pub listen: Option<SocketAddr>,
+}
+
 #[derive(Clone, Debug, Deserialize, PartialEq)]
 #[serde(deny_unknown_fields, default)]
 pub struct ServerConfig {
@@ -27,6 +33,7 @@ pub struct ServerConfig {
     pub quic_retry: bool,
     pub limits: Limits,
     pub transport: ServerTransport,
+    pub metrics: MetricsConfig,
     pub clients: BTreeMap<String, ClientPolicy>,
 }
 
@@ -43,6 +50,7 @@ impl Default for ServerConfig {
             quic_retry: false,
             limits: Limits::default(),
             transport: ServerTransport::default(),
+            metrics: MetricsConfig::default(),
             clients: BTreeMap::new(),
         }
     }
@@ -238,6 +246,8 @@ pub enum ConfigError {
     Name(NameError),
     #[error("listen port cannot be 0")]
     ListenPort,
+    #[error("metrics listen port cannot be 0")]
+    MetricsPort,
     #[error("listen port {0} falls inside dynamic_ports; move the pool or the port")]
     ListenInPool(u16),
     #[error("client `{0}` is granted the listen port {1}; a grant cannot name it")]
@@ -320,6 +330,9 @@ impl ServerConfig {
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.listen.port() == 0 {
             return Err(ConfigError::ListenPort);
+        }
+        if self.metrics.listen.is_some_and(|addr| addr.port() == 0) {
+            return Err(ConfigError::MetricsPort);
         }
         let listen = self.listen.port();
         if self.dynamic_ports.contains_number(listen) {
@@ -562,6 +575,7 @@ prefer = "tcp"
             }
         );
         assert!(!cfg.quic_retry);
+        assert_eq!(cfg.metrics.listen, None);
         assert_eq!(cfg.transport.buffer, units::ByteSize(16 * 1024));
         assert!(cfg.clients.is_empty());
         cfg.validate().unwrap();
@@ -889,5 +903,31 @@ prefer = "tcp"
         assert_eq!(split_host_port("host:"), None);
         assert_eq!(split_host_port("host:0"), None);
         assert_eq!(split_host_port(""), None);
+    }
+
+    #[test]
+    fn metrics_listen_parses_and_validates() {
+        let cfg: ServerConfig = toml::from_str("[metrics]\nlisten = \"127.0.0.1:9433\"\n").unwrap();
+        assert_eq!(cfg.metrics.listen, Some("127.0.0.1:9433".parse().unwrap()));
+        cfg.validate().unwrap();
+    }
+
+    #[test]
+    fn a_zero_metrics_port_is_rejected() {
+        let cfg: ServerConfig = toml::from_str("[metrics]\nlisten = \"127.0.0.1:0\"\n").unwrap();
+        assert_eq!(cfg.validate(), Err(ConfigError::MetricsPort));
+    }
+
+    #[test]
+    fn unknown_metrics_field_is_rejected() {
+        assert!(toml::from_str::<ServerConfig>("[metrics]\nport = 9433\n").is_err());
+    }
+
+    #[test]
+    fn changing_metrics_listen_needs_restart() {
+        let started = ServerConfig::default();
+        let mut new = started.clone();
+        new.metrics.listen = Some("127.0.0.1:9433".parse().unwrap());
+        assert!(started.needs_restart(&new));
     }
 }
