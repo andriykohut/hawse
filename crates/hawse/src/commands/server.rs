@@ -113,7 +113,19 @@ pub async fn run(
         .into_diagnostic()
         .wrap_err("cannot start the server")?;
     let addr = server.local_addr();
-    // Before systemd hears the unit is ready, so a status asked once it is finds the socket.
+    // Before systemd hears the unit is ready, so a scrape or status asked once it is finds them.
+    let metrics_server = cfg
+        .metrics
+        .listen
+        .map(|metrics_addr| {
+            let bound = crate::metrics::bind(metrics_addr)
+                .into_diagnostic()
+                .wrap_err_with(|| format!("cannot bind the metrics endpoint on {metrics_addr}"))?;
+            let bound_addr = bound.local_addr().unwrap_or(metrics_addr);
+            tracing::info!(addr = %bound_addr, "serving prometheus metrics");
+            Ok::<_, miette::Report>(tokio::spawn(bound.serve(server.metrics())))
+        })
+        .transpose()?;
     let answering = socket::bind(Role::Server).map(|bound| {
         let (keeper, kept) = watch::channel(Keeper::default());
         tokio::spawn(status::server::keep(server.events(), keeper));
@@ -165,6 +177,9 @@ pub async fn run(
     }
     // The status task's hold on the live sessions keeps the server's events open, and the
     // printer ends when they close.
+    if let Some(metrics_server) = metrics_server {
+        metrics_server.abort();
+    }
     if let Some(answering) = answering {
         answering.abort();
     }

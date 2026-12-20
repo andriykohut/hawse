@@ -1,0 +1,88 @@
+---
+source: crates/hawse/src/metrics.rs
+expression: rendered
+---
+# HELP hawse_build_info Build information about this hawse server.
+# TYPE hawse_build_info gauge
+hawse_build_info{version="0.17.0"} 1
+# HELP hawse_start_time_seconds Unix timestamp in seconds when the hawse server started.
+# TYPE hawse_start_time_seconds gauge
+hawse_start_time_seconds 1700000000
+# HELP hawse_quic_receive_buffer_bytes Kernel-reported receive buffer size of the QUIC listening socket in bytes.
+# TYPE hawse_quic_receive_buffer_bytes gauge
+hawse_quic_receive_buffer_bytes 7340032
+# HELP hawse_auth_failures_total Total failed client handshakes and authentication attempts.
+# TYPE hawse_auth_failures_total counter
+hawse_auth_failures_total{reason="handshake_failed"} 2
+hawse_auth_failures_total{reason="unknown_key"} 5
+# HELP hawse_client_connected Whether each configured client currently holds a live session (1 or 0).
+# TYPE hawse_client_connected gauge
+hawse_client_connected{client="laptop"} 0
+hawse_client_connected{client="nas"} 1
+# HELP hawse_client_info Metadata about currently connected clients.
+# TYPE hawse_client_info gauge
+hawse_client_info{client="nas",transport="quic",agent="hawse/0.17.0 \"quoted\" \\test"} 1
+# HELP hawse_client_rtt_seconds Latest measured tunnel round-trip time to each connected client in seconds.
+# TYPE hawse_client_rtt_seconds gauge
+hawse_client_rtt_seconds{client="nas"} 0.038
+# HELP hawse_client_sessions_total Total authenticated sessions accepted per client and transport.
+# TYPE hawse_client_sessions_total counter
+hawse_client_sessions_total{client="nas",transport="quic"} 3
+# HELP hawse_client_disconnects_total Total client sessions ended per client and reason.
+# TYPE hawse_client_disconnects_total counter
+hawse_client_disconnects_total{client="nas",reason="peer_left"} 2
+# HELP hawse_service_bytes_total Total bytes relayed per service and direction (in = visitor to client, out = client to visitor).
+# TYPE hawse_service_bytes_total counter
+hawse_service_bytes_total{client="nas",service="old",protocol="tcp",direction="in"} 12
+hawse_service_bytes_total{client="nas",service="old",protocol="tcp",direction="out"} 34
+hawse_service_bytes_total{client="nas",service="web",protocol="tcp",direction="in"} 1024
+hawse_service_bytes_total{client="nas",service="web",protocol="tcp",direction="out"} 8192
+hawse_service_bytes_total{client="nas",service="wg",protocol="udp",direction="in"} 500
+hawse_service_bytes_total{client="nas",service="wg",protocol="udp",direction="out"} 600
+# HELP hawse_service_connections_open Currently open TCP visitor connections or active UDP visitor sessions per service.
+# TYPE hawse_service_connections_open gauge
+hawse_service_connections_open{client="nas",service="web",protocol="tcp"} 2
+hawse_service_connections_open{client="nas",service="wg",protocol="udp"} 1
+# HELP hawse_service_connections_total Total TCP visitor connections or UDP visitor sessions opened per service.
+# TYPE hawse_service_connections_total counter
+hawse_service_connections_total{client="nas",service="old",protocol="tcp"} 1
+hawse_service_connections_total{client="nas",service="web",protocol="tcp"} 10
+hawse_service_connections_total{client="nas",service="wg",protocol="udp"} 3
+# HELP hawse_service_connection_duration_seconds Duration of completed TCP visitor connections per service in seconds.
+# TYPE hawse_service_connection_duration_seconds histogram
+hawse_service_connection_duration_seconds_bucket{client="nas",service="web",le="0.005"} 1
+hawse_service_connection_duration_seconds_bucket{client="nas",service="web",le="0.01"} 1
+hawse_service_connection_duration_seconds_bucket{client="nas",service="web",le="0.025"} 1
+hawse_service_connection_duration_seconds_bucket{client="nas",service="web",le="0.05"} 2
+hawse_service_connection_duration_seconds_bucket{client="nas",service="web",le="0.1"} 2
+hawse_service_connection_duration_seconds_bucket{client="nas",service="web",le="0.25"} 2
+hawse_service_connection_duration_seconds_bucket{client="nas",service="web",le="0.5"} 2
+hawse_service_connection_duration_seconds_bucket{client="nas",service="web",le="1"} 2
+hawse_service_connection_duration_seconds_bucket{client="nas",service="web",le="2.5"} 2
+hawse_service_connection_duration_seconds_bucket{client="nas",service="web",le="5"} 2
+hawse_service_connection_duration_seconds_bucket{client="nas",service="web",le="10"} 3
+hawse_service_connection_duration_seconds_bucket{client="nas",service="web",le="30"} 3
+hawse_service_connection_duration_seconds_bucket{client="nas",service="web",le="60"} 3
+hawse_service_connection_duration_seconds_bucket{client="nas",service="web",le="300"} 3
+hawse_service_connection_duration_seconds_bucket{client="nas",service="web",le="600"} 3
+hawse_service_connection_duration_seconds_bucket{client="nas",service="web",le="1800"} 3
+hawse_service_connection_duration_seconds_bucket{client="nas",service="web",le="3600"} 3
+hawse_service_connection_duration_seconds_bucket{client="nas",service="web",le="+Inf"} 3
+hawse_service_connection_duration_seconds_sum{client="nas",service="web"} 12.5
+hawse_service_connection_duration_seconds_count{client="nas",service="web"} 3
+# HELP hawse_service_datagrams_total Total UDP datagrams relayed per service and direction.
+# TYPE hawse_service_datagrams_total counter
+hawse_service_datagrams_total{client="nas",service="wg",direction="in"} 5
+hawse_service_datagrams_total{client="nas",service="wg",direction="out"} 6
+# HELP hawse_service_udp_drops_total Total UDP datagrams dropped on the server per service and reason.
+# TYPE hawse_service_udp_drops_total counter
+hawse_service_udp_drops_total{client="nas",service="wg",reason="queue_full"} 1
+hawse_service_udp_drops_total{client="nas",service="wg",reason="unknown"} 3
+# HELP hawse_service_udp_evictions_total Total UDP visitor sessions evicted at limits.udp_sessions_per_service.
+# TYPE hawse_service_udp_evictions_total counter
+hawse_service_udp_evictions_total{client="nas",service="wg"} 2
+# HELP hawse_service_rejected_total Total visitors or datagrams rejected per service, protocol, and reason.
+# TYPE hawse_service_rejected_total counter
+hawse_service_rejected_total{client="nas",service="web",protocol="tcp",reason="allowlist"} 4
+hawse_service_rejected_total{client="nas",service="web",protocol="tcp",reason="local_refused"} 1
+hawse_service_rejected_total{client="nas",service="wg",protocol="udp",reason="allowlist"} 4
