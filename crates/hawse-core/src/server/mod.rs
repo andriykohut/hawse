@@ -467,7 +467,7 @@ impl Server {
                                 // The TCP handshake has already proved this address.
                                 shared.auth_failed(remote.ip());
                                 shared.metrics.auth_failed(AuthFailure::HandshakeFailed);
-                                tracing::debug!(err = %chain(&err), "tcp handshake failed");
+                                tracing::debug!(%remote, err = %chain(&err), "tcp handshake failed");
                             }
                         }
                     });
@@ -531,7 +531,7 @@ impl Server {
                         shared.auth_failed(remote.ip());
                     }
                     shared.metrics.auth_failed(AuthFailure::HandshakeFailed);
-                    tracing::debug!(err = %chain(&err), "handshake failed");
+                    tracing::debug!(%remote, err = %chain(&err), "handshake failed");
                 }
             }
         });
