@@ -5,7 +5,8 @@ A release is a version tag. Pushing `vX.Y.Z` runs
 creates a GitHub Release with the archives, and pushes the image to
 `ghcr.io/andriykohut/hawse`. Pull requests and pushes to `main` that change
 anything outside `site/` run the same workflow without publishing, so a tag
-never runs a build for the first time.
+never runs a build for the first time. A tag's run cancels the runs on `main`
+for the same commit, since it repeats their jobs.
 
 ## Cutting a release
 

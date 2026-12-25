@@ -6,11 +6,11 @@ on:
   pull_request:
     paths-ignore: ['site/**']
   workflow_call:
-# A push to a pull request supersedes the run for its last one. Every other run has a group of its
-# own, so runs on main and for a release tag neither wait for each other nor are cancelled.
+# A push to a pull request supersedes the run for its last one. Every other run is grouped by commit,
+# so the run for a release tag cancels the one on main for the same commit, which has the same jobs.
 concurrency:
-  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.ref_type == 'tag' }}
 env:
   CARGO_TERM_COLOR: always
   CARGO_BUILD_WARNINGS: deny
