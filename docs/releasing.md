@@ -61,7 +61,9 @@ git tag -a v0.2.0 -m v0.2.0
 git push origin v0.2.0
 ```
 
-A transient failure only needs `gh run rerun RUN_ID --failed`.
+A transient failure only needs `gh run rerun RUN_ID --failed`. When the only
+failure is a job that no runner picked up, `rerun.yml` does that by itself, up
+to five times.
 
 `build` fails at the notices step when a new dependency uses a license that
 `about.toml` does not accept. Add it there and to `deny.toml`, which keeps the
