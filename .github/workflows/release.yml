@@ -7,6 +7,11 @@ on:
     tags: ["v*"]
     # Not applied to a tag push, so a release tag always runs.
     paths-ignore: ["site/**"]
+# As in ci.yml, a tag's run cancels the one on main for the same commit. The prefix must differ from
+# ci.yml's, which a tag's run calls: in one group, that call would cancel the run it belongs to.
+concurrency:
+  group: release-${{ github.sha }}
+  cancel-in-progress: ${{ github.ref_type == 'tag' }}
 permissions:
   contents: read
 env:
