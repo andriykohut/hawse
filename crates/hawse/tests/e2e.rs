@@ -1049,6 +1049,33 @@ fn server_config(dir: &std::path::Path) -> std::path::PathBuf {
     config
 }
 
+#[test]
+fn a_server_logs_the_transports_it_listens_on() {
+    for (tcp_fallback, transports) in [(true, "quic/udp, tcp"), (false, "quic/udp")] {
+        let dir = tempfile::tempdir().unwrap();
+        let config = server_config(dir.path());
+        let listen = fs::read_to_string(&config).unwrap();
+        fs::write(
+            &config,
+            format!("{listen}[transport]\ntcp_fallback = {tcp_fallback}\n"),
+        )
+        .unwrap();
+        let mut server = Proc(
+            hawse()
+                .args(["server", "--log", "json", "--config"])
+                .arg(&config)
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap(),
+        );
+        let line = wait_for_line(&stderr_lines(&mut server.0), "listening");
+        assert!(
+            line.contains(&format!("\"{transports}\"")),
+            "tcp_fallback = {tcp_fallback}: {line}"
+        );
+    }
+}
+
 /// Hangs `server` up and has it stop by itself: the signal's default leaves no exit code.
 fn stops_on_sighup(server: &mut Proc) {
     hang_up(&server.0);
