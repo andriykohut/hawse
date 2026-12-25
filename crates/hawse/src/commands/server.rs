@@ -163,7 +163,7 @@ pub async fn run(
         let names = cfg.clients.keys().map(String::len).max().unwrap_or(0);
         tokio::spawn(show(server.events(), names, style))
     });
-    tracing::info!(%addr, transports = "quic/udp, tcp", "listening");
+    tracing::info!(%addr, transports = transports(cfg.transport.tcp_fallback), "listening");
     tracing::info!(key = %identity.public_key(), "server key");
     if cfg.clients.is_empty() && terminal.is_none() {
         tracing::warn!(config = %located.file.display(), "no clients are authorized yet; add a [clients.NAME] table with the client's key");
@@ -192,6 +192,14 @@ pub async fn run(
         let _ = tokio::time::timeout(Duration::from_secs(1), rows).await;
     }
     Ok(())
+}
+
+fn transports(tcp_fallback: bool) -> &'static str {
+    if tcp_fallback {
+        "quic/udp, tcp"
+    } else {
+        "quic/udp"
+    }
 }
 
 /// The policy a reload of `new` puts in force over `started`, the config the server started with.
