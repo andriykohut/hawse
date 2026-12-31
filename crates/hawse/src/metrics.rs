@@ -814,11 +814,15 @@ mod tests {
     }
 
     async fn send_raw(addr: SocketAddr, req: &[u8]) -> String {
-        let mut stream = TcpStream::connect(addr).await.unwrap();
-        stream.write_all(req).await.unwrap();
-        let mut buf = Vec::new();
-        stream.read_to_end(&mut buf).await.unwrap();
-        String::from_utf8(buf).unwrap()
+        try_send_raw(addr, req).await.unwrap()
+    }
+
+    async fn try_send_raw(addr: SocketAddr, req: &[u8]) -> io::Result<String> {
+        let mut stream = TcpStream::connect(addr).await?;
+        stream.write_all(req).await?;
+        let mut reply = String::new();
+        stream.read_to_string(&mut reply).await?;
+        Ok(reply)
     }
 
     #[tokio::test]
@@ -936,14 +940,20 @@ mod tests {
             .expect("excess idle connection was not shed promptly")
             .unwrap();
         assert_eq!(n, 0);
-        // Dropping the held idle connections frees every slot so a real scrape succeeds.
+        // Dropping the held idle connections frees every slot so a real scrape succeeds. A slot is
+        // free only once its handler sees the close, so the first scrapes may still be refused.
         drop(held);
-        let reply = timeout(
-            Duration::from_secs(1),
-            send_raw(addr, b"GET /metrics HTTP/1.1\r\n\r\n"),
-        )
-        .await
-        .expect("scrape timed out after idle connections dropped");
+        let scrape = async {
+            loop {
+                match try_send_raw(addr, b"GET /metrics HTTP/1.1\r\n\r\n").await {
+                    Ok(reply) if !reply.is_empty() => break reply,
+                    _ => tokio::time::sleep(Duration::from_millis(10)).await,
+                }
+            }
+        };
+        let reply = timeout(Duration::from_secs(1), scrape)
+            .await
+            .expect("scrape timed out after idle connections dropped");
         assert!(reply.starts_with("HTTP/1.1 200 OK\r\n"), "{reply}");
     }
 }
